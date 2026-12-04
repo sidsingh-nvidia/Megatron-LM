@@ -80,6 +80,14 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         "that free to apply, falling back to 0 if neither is set.",
     )
     group.add_argument(
+        "--inference-prefill-grouped-gemm-backend",
+        type=str,
+        default="trtllm_bf16_routed",
+        choices=["vllm", "flashinfer", "torch", "trtllm_bf16_routed"],
+        help="Routed-expert grouped GEMM of a PD prefill pool; the decode pool (and an "
+        "aggregated server) runs --inference-grouped-gemm-backend.",
+    )
+    group.add_argument(
         "--eval-mode",
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
@@ -95,10 +103,10 @@ def _build_model_and_inference_config(args):
         shards = build_inference_pg_collections_for_shards(world_size, args.inference_shards)
         local_shard = next(shard for shard in shards if shard.pg_collection is not None)
         if local_shard.spec.role == "prefill":
-            # Prefill pools run the vLLM grouped GEMM (the context pins its token-count hint to
-            # the full buffer height, i.e. its throughput config); the configured backend (e.g.
-            # trtllm_bf16_routed with per-step EP row bounds) serves the decode pool.
-            args.inference_grouped_gemm_backend = "vllm"
+            # Prefill pools run --inference-prefill-grouped-gemm-backend (default: the TRT-LLM
+            # routed MoE, which is ~2.7x the vLLM kernel's throughput at a full prefill step's
+            # gathered rows); --inference-grouped-gemm-backend serves the decode pool.
+            args.inference_grouped_gemm_backend = args.inference_prefill_grouped_gemm_backend
         model = get_model_for_inference(
             pg_collection=local_shard.pg_collection,
             checkpoint_group=local_shard.process_group,

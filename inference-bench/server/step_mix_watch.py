@@ -29,16 +29,36 @@ PREFILL_CLASSES = ("prefill_only", "mixed")
 
 
 def summarize(m0, m1, seconds):
-    """One window's stats from two read_metrics snapshots `seconds` apart."""
-    mix = diff_step_mix(m0["step_mix"], m1["step_mix"]).get("all", {})
-    prefill = [mix[c] for c in PREFILL_CLASSES if c in mix]
-    decode = [d for c, d in mix.items() if c not in PREFILL_CLASSES]
+    """One window's stats from two read_metrics snapshots `seconds` apart.
+
+    Aggregated: prefill and decode steps share one engine. PD (the server reports a prefill and a
+    decode pool): prefill steps are the prefill pool's, decode steps the decode pool's; the pools
+    run in parallel, so step TPOT comes from the decode pool alone and the prefill "time share" is
+    the prefill pool's busy fraction of the window (an upper bound: gaps up to 2 s between its
+    steps count as step time).
+    """
+    diff = diff_step_mix(m0["step_mix"], m1["step_mix"])
+    mix = diff.get("all", {})
+    pd = "prefill" in diff and "decode" in diff
+    if pd:
+        prefill = list(diff["prefill"].values())
+        decode = list(diff["decode"].values())
+    else:
+        prefill = [mix[c] for c in PREFILL_CLASSES if c in mix]
+        decode = [d for c, d in mix.items() if c not in PREFILL_CLASSES]
 
     def total(group, field):
         return sum(d[field] for d in group)
 
-    steps = total(prefill, "steps") + total(decode, "steps")
-    wall = total(prefill, "wall_ms") + total(decode, "wall_ms")
+    if pd:
+        steps, wall = total(decode, "steps"), total(decode, "wall_ms")
+        prefill_time_share = total(prefill, "wall_ms") / (1e3 * seconds)
+        prefill_step_share = float("nan")
+    else:
+        steps = total(prefill, "steps") + total(decode, "steps")
+        wall = total(prefill, "wall_ms") + total(decode, "wall_ms")
+        prefill_time_share = total(prefill, "wall_ms") / wall if wall else float("nan")
+        prefill_step_share = total(prefill, "steps") / steps if steps else float("nan")
     # mcore's prompt_tokens_total counts only the computed (uncached) prompt tokens.
     computed = m1["prompt_tokens_total"] - m0["prompt_tokens_total"]
     cached = m1["prompt_tokens_cached_total"] - m0["prompt_tokens_cached_total"]
@@ -54,8 +74,9 @@ def summarize(m0, m1, seconds):
         "waiting": m1["requests_waiting"],
         "prefill_steps": total(prefill, "steps"),
         "decode_steps": total(decode, "steps"),
-        "prefill_step_share": total(prefill, "steps") / steps if steps else float("nan"),
-        "prefill_time_share": total(prefill, "wall_ms") / wall if wall else float("nan"),
+        "pd": pd,
+        "prefill_step_share": prefill_step_share,
+        "prefill_time_share": prefill_time_share,
         "prefill_tokens_per_step": per_step(prefill, "tokens"),
         "decode_tokens_per_step": per_step(decode, "tokens"),
         "prefill_step_ms": per_step(prefill, "wall_ms"),
@@ -66,6 +87,7 @@ def summarize(m0, m1, seconds):
         "prompt_tokens_cached": cached,
         "cache_hit_rate": cached / (cached + computed) if cached + computed else float("nan"),
         "step_mix": mix,
+        "pools": {pool: diff[pool] for pool in ("prefill", "decode")} if pd else None,
     }
 
 
