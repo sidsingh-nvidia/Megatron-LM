@@ -15,6 +15,8 @@ import os
 import re
 
 PREFILL_CLASSES = ("prefill_only", "mixed")
+# Dummy forwards that only join EP peers' collectives: neither prefill nor decode work.
+SKIP_CLASSES = ("ep_dummy",)
 
 
 def step_mix(path, skip):
@@ -24,6 +26,8 @@ def step_mix(path, skip):
     cached = []
     for r in rows:
         for step_class, d in r["step_mix"].items():
+            if step_class in SKIP_CLASSES:
+                continue
             group = totals["P" if step_class in PREFILL_CLASSES else "D"]
             for f in group:
                 group[f] += d[f]

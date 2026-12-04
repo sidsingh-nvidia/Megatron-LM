@@ -42,6 +42,8 @@ DECODE_GRAY = "#9c9a95"
 TEXT, MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"
 MODEL_STYLE = [(BLUE, "o", "-"), (ORANGE, "^", "--")]  # per --ramp, in order
 PREFILL_CLASSES = ("prefill_only", "mixed")
+# Dummy forwards that only join EP peers' collectives: neither prefill nor decode work.
+SKIP_CLASSES = ("ep_dummy",)
 
 
 def level_stats(level_dir):
@@ -53,6 +55,8 @@ def level_stats(level_dir):
     d = dict(steps=0.0, tokens=0.0, wall_ms=0.0)
     for r in rows:
         for step_class, c in r["step_mix"].items():
+            if step_class in SKIP_CLASSES:
+                continue
             group = p if step_class in PREFILL_CLASSES else d
             for f in group:
                 group[f] += c[f]

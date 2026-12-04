@@ -12,7 +12,11 @@ from typing import Dict, List, Optional, Tuple, TypedDict
 import torch
 
 from megatron.core.inference.config import AsyncScheduleMode
-from megatron.core.inference.engines.step_time_metrics import classify_step, classify_step_mix
+from megatron.core.inference.engines.step_time_metrics import (
+    EP_DUMMY_STEP_CLASS,
+    classify_step,
+    classify_step_mix,
+)
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
@@ -200,6 +204,16 @@ class EngineLoopMixin:
             ep_any_prefill=self.context.step_ep_any_prefill,
         )
         self._step_time_histogram.observe(step_class, step_time * 1e3)
+
+    def _step_mix_clock(self, idle: bool) -> None:
+        """Stop the step-mix clock while the engine idles (idle=True), or restart it as a
+        step begins after idling (idle=False)."""
+        counter = getattr(self, "_step_mix_counter", None)
+        if counter is not None:
+            if idle:
+                counter.idle()
+            else:
+                counter.start()
 
     def _observe_step_mix(self, decode_only) -> None:
         """Count every launched forward by step class (local batch mix + EP consensus).
@@ -643,6 +657,7 @@ class EngineLoopMixin:
         Returns:
             Active request IDs, finished requests, and step metadata.
         """
+        self._step_mix_clock(idle=False)
         last_step_data = await self.async_forward()
         ret = await self.async_bookkeep(*last_step_data)
         # The coordinator loop freezes once every EP rank is idle instead.
@@ -804,12 +819,16 @@ class EngineLoopMixin:
             advance_clocks: Whether this forward is the pass's step. False when a
                 step that ran no model already advanced the step and LRU clocks.
         """
+        self._step_mix_clock(idle=False)
         self.step_start_event.record()
         nvtx_range_push("EP-dummy-forward")
         self.controller.dummy_forward()
         self.step_end_event.record()
         self.step_end_event.synchronize()
         nvtx_range_pop("EP-dummy-forward")
+        counter = getattr(self, "_step_mix_counter", None)
+        if counter is not None:
+            counter.observe(EP_DUMMY_STEP_CLASS, 0)
         if advance_clocks:
             self.context.step_count += 1
             self.context.prefix_cache_lru_clock += 1
@@ -909,6 +928,7 @@ class EngineLoopMixin:
                         # as for a pending transfer, since a release may free capacity any
                         # time. With peers each retry runs a dummy forward on every rank.
                         self._collect_gc_while_idle(drained=not self.waiting_request_ids)
+                        self._step_mix_clock(idle=True)
                         await asyncio.sleep(
                             0.001
                             if local_pending_transfers > 0

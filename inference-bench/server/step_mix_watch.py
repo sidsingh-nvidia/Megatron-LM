@@ -26,13 +26,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from steady_client import diff_step_mix, read_metrics  # noqa: E402
 
 PREFILL_CLASSES = ("prefill_only", "mixed")
+# Dummy forwards that only join EP peers' collectives: neither prefill nor decode work.
+SKIP_CLASSES = ("ep_dummy",)
 
 
 def summarize(m0, m1, seconds):
     """One window's stats from two read_metrics snapshots `seconds` apart."""
     mix = diff_step_mix(m0["step_mix"], m1["step_mix"]).get("all", {})
     prefill = [mix[c] for c in PREFILL_CLASSES if c in mix]
-    decode = [d for c, d in mix.items() if c not in PREFILL_CLASSES]
+    decode = [d for c, d in mix.items() if c not in PREFILL_CLASSES + SKIP_CLASSES]
 
     def total(group, field):
         return sum(d[field] for d in group)

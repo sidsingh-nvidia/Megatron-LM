@@ -10,7 +10,10 @@ prefill that step (from the EP consensus), or ``decode`` when the step had no su
 The step-mix counters (:class:`StepMixCounter`) cover every step at no GPU cost: they split
 ``prefill`` into ``prefill_only`` (no decode request in this rank's batch) and ``mixed``
 (prefill and decode requests together), and time each step by host wall clock between
-consecutive steps, which under steady load approximates its GPU time.
+consecutive steps, which under steady load approximates its GPU time. An engine with no work
+of its own that joins its expert-parallel peers' collectives runs a dummy forward; those are
+counted as ``ep_dummy`` with no tokens, so the share of EP steps an engine sat idle is visible
+and their time is not charged to the engine's next real step.
 """
 
 import time
@@ -18,6 +21,9 @@ from typing import Dict, List, Optional
 
 # Upper bounds (ms) of the histogram buckets, powers of two; a final +Inf bucket is implied.
 STEP_TIME_BUCKETS_MS: List[float] = [2.0**k for k in range(-2, 11)]  # 0.25 .. 1024
+
+# Step-mix class of a dummy forward run only to join expert-parallel peers' collectives.
+EP_DUMMY_STEP_CLASS = "ep_dummy"
 
 
 def classify_step(local_prefill: bool, ep_any_prefill: Optional[bool]) -> str:
@@ -67,8 +73,15 @@ class StepMixCounter:
         self._last_step_end = now
 
     def idle(self) -> None:
-        """Restart the clock after the engine idled, so idle time is not charged to a step."""
+        """Stop the clock while the engine idles, so idle time is not charged to a step."""
         self._last_step_end = None
+
+    def start(self, now: Optional[float] = None) -> None:
+        """Mark the start of a step: if the clock stopped (the engine idled), restart it here, so
+        the step is timed from its own start rather than left untimed. A no-op between
+        back-to-back steps, which stay timed by the gap since the previous step ended."""
+        if self._last_step_end is None:
+            self._last_step_end = time.perf_counter() if now is None else now
 
     def snapshot(self) -> Dict[str, Dict[str, float]]:
         """{class: {"steps", "tokens", "wall_ms"}}."""

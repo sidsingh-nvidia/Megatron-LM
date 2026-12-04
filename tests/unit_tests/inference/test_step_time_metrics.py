@@ -3,14 +3,18 @@
 """Step-time histograms and step-mix counters by step class: classification, bucketing, the
 engine hooks, Prometheus rendering, and the steady-state client's window diff."""
 
+import asyncio
 import os
 import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 
+from megatron.core.inference.engines.dynamic.loop import EngineLoopMixin
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
 from megatron.core.inference.engines.step_time_metrics import (
+    EP_DUMMY_STEP_CLASS,
     STEP_TIME_BUCKETS_MS,
     StepMixCounter,
     StepTimeHistogram,
@@ -202,3 +206,77 @@ def test_step_mix_pools_by_native_disaggregation_engine_names():
     assert window["prefill"]["prefill_only"]["steps"] == 2
     assert window["decode"]["decode"]["steps"] == 4
     assert window["decode"]["decode"]["wall_ms"] == pytest.approx(48.0)
+
+
+class _Event:
+    def record(self) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+
+def _dummy_forward_engine(counter):
+    engine = SimpleNamespace(
+        step_start_event=_Event(),
+        step_end_event=_Event(),
+        controller=SimpleNamespace(dummy_forward=lambda: None),
+        context=SimpleNamespace(step_count=0, prefix_cache_lru_clock=0),
+        _step_mix_counter=counter,
+    )
+    engine._step_mix_clock = types.MethodType(EngineLoopMixin._step_mix_clock, engine)
+    return engine
+
+
+@pytest.mark.parametrize("advance_clocks", [True, False])
+def test_ep_dummy_forward_counts_as_its_own_step_class(monkeypatch, advance_clocks):
+    """A dummy forward that only joins EP peers is an ep_dummy step with no tokens, and its time
+    is not charged to the engine's next real step."""
+    from megatron.core.inference.engines import step_time_metrics
+
+    monkeypatch.setattr(step_time_metrics.time, "perf_counter", lambda: 10.050)
+    counter = StepMixCounter()
+    engine = _dummy_forward_engine(counter)
+    counter.observe("prefill_only", 512, now=10.000)  # starts the clock
+    asyncio.run(EngineLoopMixin._ep_dummy_forward(engine, advance_clocks=advance_clocks))
+    counter.observe("prefill_only", 256, now=10.060)
+
+    snap = counter.snapshot()
+    assert snap[EP_DUMMY_STEP_CLASS] == {"steps": 1, "tokens": 0, "wall_ms": pytest.approx(50.0)}
+    # Timed from the dummy forward's end (10 ms), not from the previous prefill (60 ms).
+    assert snap["prefill_only"] == {"steps": 2, "tokens": 768, "wall_ms": pytest.approx(10.0)}
+    assert engine.context.step_count == (1 if advance_clocks else 0)
+
+
+def test_ep_dummy_forward_without_counter_still_advances_clocks():
+    engine = _dummy_forward_engine(None)
+    asyncio.run(EngineLoopMixin._ep_dummy_forward(engine))
+    assert engine.context.step_count == 1
+    assert engine.context.prefix_cache_lru_clock == 1
+
+
+def test_step_mix_counter_times_a_step_after_idle_from_its_start():
+    """An engine that idles between requests (a lightly loaded prefill pool) times each step
+    from its own start, not from the previous step's end."""
+    counter = StepMixCounter()
+    counter.observe("prefill_only", 100, now=10.0)
+    counter.idle()  # waits 5 s for the next request
+    counter.start(now=15.0)
+    counter.observe("prefill_only", 200, now=15.040)
+    counter.start(now=15.040)  # back-to-back: the clock is running, so no-op
+    counter.observe("prefill_only", 300, now=15.070)
+    assert counter.snapshot()["prefill_only"] == {
+        "steps": 3,
+        "tokens": 600,
+        "wall_ms": pytest.approx(70.0),
+    }
+
+
+def test_step_mix_clock_idles_and_restarts_through_the_engine_hook():
+    counter = StepMixCounter()
+    engine = _dummy_forward_engine(counter)
+    counter.observe("decode", 8, now=1.0)
+    engine._step_mix_clock(idle=True)
+    assert counter._last_step_end is None
+    engine._step_mix_clock(idle=False)
+    assert counter._last_step_end is not None
