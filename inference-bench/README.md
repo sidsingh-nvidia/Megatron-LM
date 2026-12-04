@@ -181,6 +181,7 @@ All knobs are environment variables passed with `sbatch --export=ALL,KNOB=value,
 | `ETP` | expert tensor parallel size | 1 |
 | `EP` | expert parallel size; below world / ETP the experts are replicated over world / (EP x ETP) copies (narrow EP) | world / ETP |
 | `DISPATCHER` | MoE EP dispatcher: `nccl` \| `nvls` \| `nvl_a2a` | `nvls` |
+| `PREFILL_DISPATCHER` | with `PD=1`: the prefill pool's dispatcher (`DISPATCHER` is then the decode pool's); `nvl_a2a` needs `COMBINE_PRECISION=bf16` | `DISPATCHER` |
 | `COMBINE_PRECISION` | MoE combine buffer: `fp32` \| `bf16` (`nvl_a2a` needs `bf16`) | `fp32` |
 | `GEMM_BACKEND` | routed-expert grouped GEMM: `trtllm_bf16_routed` \| `vllm` \| `flashinfer` \| `torch` | `trtllm_bf16_routed` |
 | `ASYNC` | 1 = async scheduling | 1 |

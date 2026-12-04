@@ -84,6 +84,15 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
     )
+    group.add_argument(
+        "--prefill-moe-token-dispatcher-type",
+        type=str,
+        choices=["nccl", "nvls", "nvl_a2a", "deepep"],
+        default=None,
+        help="With --inference-shards declaring disaggregation: the prefill pool's MoE token "
+        "dispatcher. The decode pool keeps --inference-moe-token-dispatcher-type. Unset: both "
+        "pools use --inference-moe-token-dispatcher-type.",
+    )
     return parser
 
 
@@ -99,6 +108,18 @@ def _build_model_and_inference_config(args):
             # the full buffer height, i.e. its throughput config); the configured backend (e.g.
             # trtllm_bf16_routed with per-step EP row bounds) serves the decode pool.
             args.inference_grouped_gemm_backend = "vllm"
+            # The pools share no MoE collective (each has its own EP group and symmetric
+            # buffers), so the prefill pool may run a different dispatcher from the decode pool.
+            if args.prefill_moe_token_dispatcher_type is not None:
+                args.inference_moe_token_dispatcher_type = args.prefill_moe_token_dispatcher_type
+        if dist.get_rank(group=local_shard.process_group) == 0:
+            print(
+                f"{local_shard.spec.role} pool: MoE token dispatcher "
+                f"{args.inference_moe_token_dispatcher_type}, grouped GEMM backend "
+                f"{args.inference_grouped_gemm_backend}, combine precision "
+                f"{args.inference_moe_combine_precision}",
+                flush=True,
+            )
         model = get_model_for_inference(
             pg_collection=local_shard.pg_collection,
             checkpoint_group=local_shard.process_group,
@@ -114,6 +135,11 @@ def _build_model_and_inference_config(args):
             inference_config.async_sched_mode = AsyncScheduleMode.LEGACY
         return model, inference_config
 
+    if args.prefill_moe_token_dispatcher_type is not None:
+        raise ValueError(
+            "--prefill-moe-token-dispatcher-type needs --inference-shards declaring "
+            "prefill/decode disaggregation"
+        )
     model = get_model_for_inference()
     inference_config = get_inference_config_from_model_and_args(model, args)
     return model, inference_config
