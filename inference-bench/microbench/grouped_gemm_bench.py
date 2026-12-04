@@ -1,6 +1,6 @@
 """Routed-expert MoE (grouped GEMM) backends in isolation, at Nemotron 3 Ultra's per-GPU shape.
 
-Ultra at EP64: 512 experts, 8 local, top-22, hidden (latent) K=2048, expert FFN N=5120, non-gated
+Ultra at EP64 (--ep; default 64): 512 experts, 8 local, top-22, hidden (latent) K=2048, expert FFN N=5120, non-gated
 squared ReLU. With the NVLS dispatcher every GPU sees all T gathered tokens and runs the MoE for the
 (token, expert) pairs that hit its 8 experts. One call = fc1 + activation + fc2 + weighted sum.
 
@@ -11,9 +11,11 @@ Backends (each skipped with the reason if unavailable or wrong):
   fi_mxfp8         megatron flashinfer_routed_mxfp8_moe (TRT-LLM MXFP8); opt-in via --backends
 
 Correctness vs an fp32 PyTorch reference (relative error), then per-call time in a CUDA graph
-(48 calls = one per MoE layer) and achieved bandwidth over the weights of the local experts hit.
+(48 calls = one per MoE layer), achieved bandwidth over the weights of the local experts hit, and
+achieved TFLOPS over the routed (token, local expert) pairs (fc1 + fc2). Small token counts are
+weight-bandwidth bound (decode); large ones are compute bound (prefill).
 
-    python inference-bench/microbench/grouped_gemm_bench.py [--tokens 1 8 128 1024]
+    python inference-bench/microbench/grouped_gemm_bench.py [--ep 32] [--tokens 1 8 128 1024]
 """
 
 import argparse
@@ -27,6 +29,7 @@ E_LOCAL = E_GLOBAL // EP
 K, N = 2048, 5120
 CALLS = 48
 PEAK_TBS = 8.0
+PEAK_TFLOPS = 2500.0  # GB200 dense bf16
 
 
 def make_inputs(t, seed=0):
@@ -197,17 +200,20 @@ def time_graph(fn, reps=30):
 
 
 def main():
+    global EP, E_LOCAL
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--ep", type=int, default=EP, help="expert-parallel size (local experts = 512 / ep)")
     p.add_argument("--tokens", type=int, nargs="+", default=[2 ** i for i in range(14)])
     p.add_argument("--backends", nargs="+", default=["vllm_triton", "fi_cutlass_bf16", "fi_trtllm_bf16"],
                    help=f"any of {list(BACKENDS)} (fi_mxfp8 is opt-in)")
     args = p.parse_args()
+    EP, E_LOCAL = args.ep, E_GLOBAL // args.ep
 
     torch.manual_seed(0)
     fc1 = (torch.randn(E_LOCAL, N, K, device="cuda") * K ** -0.5).bfloat16()
     fc2 = (torch.randn(E_LOCAL, K, N, device="cuda") * N ** -0.5).bfloat16()
     expert_mb = (N * K * 2 * 2) / 1e6
-    print(f"GPU {torch.cuda.get_device_name()}; Ultra EP64 shape: {E_LOCAL} local of {E_GLOBAL} experts, "
+    print(f"GPU {torch.cuda.get_device_name()}; Ultra EP{EP} shape: {E_LOCAL} local of {E_GLOBAL} experts, "
           f"top-{TOPK}, K={K}, N={N}; {expert_mb:.0f} MB bf16 per expert (fc1+fc2); {CALLS} calls/graph")
 
     states, runs = {}, {}
@@ -237,8 +243,8 @@ def main():
             runs.pop(name)
 
     names = list(runs)
-    print(f"\nper MoE call, us (achieved TB/s over hit local experts; % of {PEAK_TBS} TB/s)")
-    print(f"{'tokens':>6} {'pairs':>6} {'hit':>3} | " + " | ".join(f"{n:>22}" for n in names))
+    print(f"\nper MoE call: us (TB/s over hit local experts, % of {PEAK_TBS}; TFLOPS, % of {PEAK_TFLOPS:.0f})")
+    print(f"{'tokens':>6} {'pairs':>7} {'hit':>3} | " + " | ".join(f"{n:>33}" for n in names))
     for t in args.tokens:
         hidden, routing, probs = make_inputs(t, seed=t)
         local = routing < E_LOCAL
@@ -250,12 +256,14 @@ def main():
                 with torch.inference_mode():
                     us = time_graph(lambda: runs[name](states[name], hidden, routing, probs))
                 tbs = hit * N * K * 2 * bpw / (us * 1e-6) / 1e12
-                cells.append(f"{us:8.1f} ({tbs:4.1f}, {100 * tbs / PEAK_TBS:3.0f}%)")
+                tflops = pairs * 4 * N * K / (us * 1e-6) / 1e12
+                cells.append(f"{us:8.1f} ({tbs:4.1f}, {100 * tbs / PEAK_TBS:3.0f}%; "
+                             f"{tflops:6.0f}, {100 * tflops / PEAK_TFLOPS:3.0f}%)")
             except Exception as e:  # noqa: BLE001
-                cells.append(f"{'err ' + type(e).__name__:>22}")
+                cells.append(f"{'err ' + type(e).__name__:>33}")
                 if t == args.tokens[0]:
                     print(f"  {name} timing error: {type(e).__name__}: {str(e)[:300]}")
-        print(f"{t:6d} {pairs:6d} {hit:3d} | " + " | ".join(f"{c:>22}" for c in cells))
+        print(f"{t:6d} {pairs:7d} {hit:3d} | " + " | ".join(f"{c:>33}" for c in cells))
 
 
 if __name__ == "__main__":
