@@ -37,6 +37,11 @@
 #                   capture range = cudaProfilerApi, driven by the client's /start_profile and
 #                   /stop_profile (CLIENT=smoke PROFILE=1). Traces: <exp dir>/trace_node<N>*.nsys-rep
 #                   (default: 0)
+#   PD              1 = prefill/decode disaggregation on one node: a prefill instance on the first
+#                   PREFILL_GPUS GPUs and a decode instance on the rest (TP = their GPU counts),
+#                   NixlConnector between them, vllm_pd_proxy.py on port 5000   (default: 0)
+#   PREFILL_GPUS    with PD=1: prefill instance GPUs, 1-3                  (default: 2)
+#   PD_BLOCK_SIZE   with PD=1: --block-size of both instances              (default: 128)
 # Other launch_minf.sh knobs (EP, DISPATCHER, BUFFER_GB, ...) do not apply and are ignored.
 
 SCRIPT=inference-bench/server/launch_vllm.sh
@@ -176,7 +181,8 @@ ARGS+=(--attention-config.use_trtllm_attention false)
 [ "${NVLINK_AGRS:-0}" == "1" ] && ARGS+=(--all2all-backend allgather_reducescatter)
 [ "${PROFILE:-0}" == "1" ] && ARGS+=(--profiler-config.profiler cuda)
 # The API server (node 0) splits reasoning from the answer; headless nodes run no API server.
-[ "${NODE_RANK}" == "0" ] && ARGS+=(--reasoning-parser nemotron_v3)
+# Under PD=1 every node runs its own instance with an API server.
+{ [ "${NODE_RANK}" == "0" ] || [ "${PD:-0}" == "1" ]; } && ARGS+=(--reasoning-parser nemotron_v3)
 [ "${FP8_RECIPE:-}" == "mxfp8" ] && ARGS+=(--quantization mxfp8)
 if [ "${PREFIX_CACHING:-1}" == "1" ]; then
     ARGS+=(--enable-prefix-caching)
@@ -186,7 +192,7 @@ fi
 
 # Multi-node: node 0 publishes its address and hosts the API server; the others join headless.
 HEAD_IP_FILE="${EXP_DIR}/head_ip"
-if [ "${NUM_NODES}" -gt 1 ]; then
+if [ "${NUM_NODES}" -gt 1 ] && [ "${PD:-0}" != "1" ]; then
     if [ "${NODE_RANK}" == "0" ]; then
         getent hosts "$(hostname)" | awk '{print $1}' | head -1 > "${HEAD_IP_FILE}"
     else
@@ -202,6 +208,179 @@ fi
 # shellcheck disable=SC2206  # EXTRA_ARGS is a flag list
 ARGS+=(${EXTRA_ARGS:-})
 
+# ── PD=1 over several nodes: one vLLM instance per node, behind vLLM's router ────
+# The first PREFILL_NODES nodes each run a prefill instance (NixlConnector kv_producer), the rest a
+# decode instance (kv_consumer), each with TP = the node's 4 GPUs. Node 0 also runs vLLM's official
+# router (vllm-project/router, `vllm-router --vllm-pd-disaggregation`) on port 5000: it sends each
+# request to a prefill instance, then to a decode instance with the prefill's kv_transfer_params,
+# and the decode instance pulls the KV / Mamba state over NIXL. Every instance publishes KV-cache
+# events (ZMQ) so the router's kv_aware policy can score prefix reuse and load.
+# Logs: server_prefill_node<N>.log / server_decode_node<N>.log, router.log.
+#   PREFILL_NODES          prefill nodes (the rest decode)                     (default: 1)
+#   ROUTER_PREFILL_POLICY  router policy of the prefill stage                  (default: kv_aware)
+#   ROUTER_DECODE_POLICY   router policy of the decode stage                   (default: kv_aware)
+#   VLLM_ROUTER_BIN        vllm-router binary, built from a release tag by tools/vllm-router/build.sh
+#                          (PyPI's newest aarch64 wheel, 0.1.17, predates P/D KV events for decode
+#                          and hybrid-model layouts)   (default: tools/vllm-router/v0.1.18/vllm-router)
+if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
+    P_NODES=${PREFILL_NODES:-1}
+    (( P_NODES >= 1 && P_NODES < NUM_NODES )) || { echo "PREFILL_NODES must be 1-$((NUM_NODES - 1))"; exit 1; }
+    ROLE=decode; KV_ROLE=kv_consumer
+    (( NODE_RANK < P_NODES )) && { ROLE=prefill; KV_ROLE=kv_producer; }
+    unset UCX_TLS
+    export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+    export VLLM_SSM_CONV_STATE_LAYOUT=DS
+    # Full 32-byte block hashes in the KV events, as the router's kv_aware policy computes them.
+    export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
+    PORT=8000
+    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
+    PD_ARGS=(
+        --data-parallel-size 1 --tensor-parallel-size 4 --port "${PORT}"
+        --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"${KV_ROLE}\"}"
+        --no-disable-hybrid-kv-cache-manager
+        --block-size "${PD_BLOCK_SIZE:-128}"
+        --prefix-caching-hash-algo sha256_cbor
+        --kv-events-config "${EVENTS}"
+    )
+    LOG="${SCRATCH}/server_${ROLE}_node${NODE_RANK}.log"
+    trap 'exit 0' TERM
+    trap '[ -n "${SERVER_PID:-}" ] && kill -TERM "${SERVER_PID}" 2>/dev/null
+          [ -n "${ROUTER_PID:-}" ] && kill -TERM "${ROUTER_PID}" 2>/dev/null
+          cp "${LOG}" "${EXP_DIR}/$(basename "${LOG}")" 2>/dev/null
+          cp "${SCRATCH}/router.log" "${EXP_DIR}/router.log" 2>/dev/null' EXIT
+    mkdir -p "${EXP_DIR}/pd_nodes"
+    hostname > "${EXP_DIR}/pd_nodes/${NODE_RANK}_${ROLE}"
+    vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" > "${LOG}" 2>&1 &
+    SERVER_PID=$!
+    if [ "${NODE_RANK}" != "0" ]; then
+        wait "${SERVER_PID}"
+        touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
+        exit 1
+    fi
+
+    # Node 0: config, router, readiness.
+    until [ "$(ls "${EXP_DIR}/pd_nodes" | wc -l)" -ge "${NUM_NODES}" ]; do sleep 2; done
+    ROUTER_ARGS=(--vllm-pd-disaggregation --host 0.0.0.0 --port 5000 --kv-connector nixl
+                 --prefill-policy "${ROUTER_PREFILL_POLICY:-kv_aware}"
+                 --decode-policy "${ROUTER_DECODE_POLICY:-kv_aware}"
+                 --kv-event-block-size "${PD_BLOCK_SIZE:-128}"
+                 --worker-startup-timeout-secs 3600 --request-timeout-secs 21600
+                 # The router's default admission cap (--max-concurrent-requests 32768, a token
+                 # bucket refilled at that rate per second) never binds at our loads; past it,
+                 # requests would wait in a 100-slot queue for up to 60 s, then fail.
+                 --log-level "${ROUTER_LOG_LEVEL:-info}")
+    for f in "${EXP_DIR}"/pd_nodes/*; do
+        host=$(cat "$f"); url="http://${host}:${PORT}"
+        case "$f" in *_prefill) ROUTER_ARGS+=(--prefill "${url}") ;; *) ROUTER_ARGS+=(--decode "${url}") ;; esac
+        # Every instance's KV events (live + replay), for prefix-reuse and load scoring.
+        ROUTER_ARGS+=(--pd-kv-events "${url}=tcp://${host}:5557"
+                      --kv-event-replay-source "${url}=tcp://${host}:5558")
+    done
+    cat > "${EXP_DIR}/config.env" <<EOF
+EXP_NAME=${EXP_NAME:-run}
+SLURM_JOB_ID=${SLURM_JOB_ID}
+TOKENIZER=${HF_MODEL}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} PD=1 PREFILL_NODES=${P_NODES} PREFILL_TP=4 DECODE_TP=4 PREFIX_CACHING=${PREFIX_CACHING:-1} ROUTER=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router} ROUTER_PREFILL_POLICY=${ROUTER_PREFILL_POLICY:-kv_aware} ROUTER_DECODE_POLICY=${ROUTER_DECODE_POLICY:-kv_aware} PROFILE=${PROFILE:-0}
+CMD=vllm serve ${ARGS[*]} ${PD_ARGS[*]}
+ROUTER_CMD=vllm-router ${ROUTER_ARGS[*]}
+EOF
+    ROUTER_BIN=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router}
+    [ -x "${ROUTER_BIN}" ] || { echo "No vllm-router at ${ROUTER_BIN}; build it with tools/vllm-router/build.sh"
+                                touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
+    "${ROUTER_BIN}" "${ROUTER_ARGS[@]}" > "${SCRATCH}/router.log" 2>&1 &
+    ROUTER_PID=$!
+    # Ready once every instance serves and the router answers.
+    for f in "${EXP_DIR}"/pd_nodes/*; do
+        until curl -sf "http://$(cat "$f"):${PORT}/health" > /dev/null; do
+            kill -0 "${SERVER_PID}" 2>/dev/null && kill -0 "${ROUTER_PID}" 2>/dev/null && \
+                [ ! -f "${EXP_DIR}/server_failed" ] || {
+                echo "An instance or the router exited during startup; see ${EXP_DIR}"
+                touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
+            sleep 5
+        done
+    done
+    until curl -sf localhost:5000/v1/models > /dev/null; do
+        kill -0 "${ROUTER_PID}" 2>/dev/null || { echo "Router exited; see ${EXP_DIR}/router.log"
+                                                 touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
+        sleep 5
+    done
+    echo "Server ready."
+    echo "Server reachable at: http://$(hostname):5000/v1"
+    hostname > "${EXP_DIR}/host.tmp" && mv "${EXP_DIR}/host.tmp" "${EXP_DIR}/host"
+    wait -n "${SERVER_PID}" "${ROUTER_PID}"
+    touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
+    exit 1
+fi
+
+# ── PD=1: prefill/decode disaggregation on one node ───────────────────────────
+# One prefill instance on GPUs [0, PREFILL_GPUS) and one decode instance on the rest, each a
+# separate `vllm serve` with TP = its GPU count, linked by the NixlConnector (the prefill instance
+# keeps each request's KV / Mamba state; the decode instance pulls it over NIXL, as in vLLM's hybrid
+# SSM P/D: https://vllm.ai/blog/2026-04-21-hybrid-ssm-disagg). vllm_pd_proxy.py serves port 5000
+# and runs every request on both. Logs: server_prefill.log, server_decode.log, proxy.log.
+if [ "${PD:-0}" == "1" ]; then
+    [ "${NUM_NODES}" == "1" ] || { echo "PD=1 supports one node for now"; exit 1; }
+    P_GPUS=${PREFILL_GPUS:-2}
+    D_GPUS=$((4 - P_GPUS))
+    (( P_GPUS > 0 && D_GPUS > 0 )) || { echo "PREFILL_GPUS must be 1-3"; exit 1; }
+    # The cluster sets UCX_TLS=tcp, which keeps NIXL off the GPU transports; let UCX choose.
+    unset UCX_TLS
+    export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+    # Mamba conv-state layout for NIXL transfers. vLLM's blog needs it only for different P/D TP
+    # sizes; vLLM's router docs and Dynamo's Nemotron recipes set it on both stages always.
+    export VLLM_SSM_CONV_STATE_LAYOUT=DS
+    PD_ARGS=(
+        --data-parallel-size 1
+        --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+        # The hybrid KV cache manager, which the NixlConnector's Mamba state transfer needs.
+        --no-disable-hybrid-kv-cache-manager
+        --block-size "${PD_BLOCK_SIZE:-128}"
+    )
+    trap 'exit 0' TERM
+    trap 'for p in ${PIDS:-}; do kill -TERM "$p" 2>/dev/null; done
+          for f in server_prefill server_decode proxy; do
+              cp "${SCRATCH}/$f.log" "${EXP_DIR}/$f.log" 2>/dev/null; done' EXIT
+    cat > "${EXP_DIR}/config.env" <<EOF
+EXP_NAME=${EXP_NAME:-run}
+SLURM_JOB_ID=${SLURM_JOB_ID}
+TOKENIZER=${HF_MODEL}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=1 PD=1 PREFILL_GPUS=${P_GPUS} PREFILL_TP=${P_GPUS} DECODE_TP=${D_GPUS} PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} PROFILE=${PROFILE:-0}
+CMD=vllm serve ${ARGS[*]} ${PD_ARGS[*]}
+EOF
+    gpus() { seq -s, "$1" "$(( $1 + $2 - 1 ))"; }
+    VLLM_NIXL_SIDE_CHANNEL_PORT=5600 CUDA_VISIBLE_DEVICES=$(gpus 0 "${P_GPUS}") \
+        vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" --tensor-parallel-size "${P_GPUS}" --port 8100 \
+        > "${SCRATCH}/server_prefill.log" 2>&1 &
+    PIDS="$!"
+    VLLM_NIXL_SIDE_CHANNEL_PORT=5700 CUDA_VISIBLE_DEVICES=$(gpus "${P_GPUS}" "${D_GPUS}") \
+        vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" --tensor-parallel-size "${D_GPUS}" --port 8200 \
+        > "${SCRATCH}/server_decode.log" 2>&1 &
+    PIDS="${PIDS} $!"
+    for f in server_prefill server_decode; do
+        until grep -q "Application startup complete." "${SCRATCH}/$f.log" 2>/dev/null; do
+            for p in ${PIDS}; do
+                kill -0 "$p" 2>/dev/null && continue
+                echo "A vLLM instance exited during startup; see ${EXP_DIR}/$f.log"
+                touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
+                exit 1
+            done
+            sleep 5
+        done
+    done
+    python3 inference-bench/server/vllm_pd_proxy.py --port 5000 \
+        --prefill localhost:8100 --decode localhost:8200 > "${SCRATCH}/proxy.log" 2>&1 &
+    PIDS="${PIDS} $!"
+    until curl -sf localhost:5000/health > /dev/null; do sleep 2; done
+    echo "Server ready."
+    echo "Server reachable at: http://$(hostname):5000/v1"
+    hostname > "${EXP_DIR}/host.tmp" && mv "${EXP_DIR}/host.tmp" "${EXP_DIR}/host"
+    # Serve until one process exits (a failure) or the client's scancel stops the job.
+    # shellcheck disable=SC2086
+    wait -n ${PIDS}
+    touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
+    exit 1
+fi
+
 # Live log on node-local scratch; the EXIT trap (normal exit, failure, or SIGTERM from a client's
 # scancel) stops the server and copies the log to EXP_DIR as server_node<N>.log.
 LOG="${SCRATCH}/server_node${NODE_RANK}.log"
@@ -216,7 +395,7 @@ if [ "${NODE_RANK}" == "0" ]; then
 EXP_NAME=${EXP_NAME:-run}
 SLURM_JOB_ID=${SLURM_JOB_ID}
 TOKENIZER=${HF_MODEL}
-FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} PROFILE=${PROFILE:-0}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} SP_SHARED_TP=${SP_SHARED_TP:-0} PROFILE=${PROFILE:-0}
 CMD=vllm serve ${ARGS[*]}
 EOF
 fi
