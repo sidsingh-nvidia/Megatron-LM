@@ -6,7 +6,8 @@ Nemotron MoE models, built to compare the MoE expert-parallel dispatchers (`nvls
 - `server/launch_minf.sh`: one sbatch script that serves nano-3.5 or Super v3 on one 4-GPU node (Ultra v3
   on two) and, optionally, runs a throughput sweep or an nsys profile inside the same job.
 - `server/launch_vllm.sh`: the vLLM counterpart (one engine over all the job's GPUs: TP x DP with
-  expert parallelism over every GPU), with the same port, experiment directory and client handshake.
+  expert parallelism over every GPU), with the same port, experiment directory and client handshake;
+  `PD=1` serves prefill/decode-disaggregated (see "vLLM prefill/decode disaggregation").
 - `run.sh` + `configs/`: submit a server and its client from one run config (see "Run configs").
 - `server/steady_client.py`: the steady-state MATH client (closed-loop load at fixed concurrency,
   throughput from the server's `/metrics`); see "Steady-state MATH workflow".
@@ -70,6 +71,85 @@ All four use the defaults (`nvls`, TRT-LLM BF16 routed MoE, async scheduling) pl
 
 The client is the steady-state MATH workflow below; `configs/nanov3p5_smoke.env` instead runs the
 GSM8K smoke sweep (`CLIENT=smoke`).
+
+## vLLM prefill/decode disaggregation
+
+`FRAMEWORK=vllm PD=1` serves the model with vLLM's own P/D stack: separate prefill and decode
+`vllm serve` instances, the KV cache and Mamba state moving prefill -> decode over NIXL
+(`NixlConnector`, vLLM's hybrid-SSM P/D, https://vllm.ai/blog/2026-04-21-hybrid-ssm-disagg), and a
+front end on port 5000 that runs each request on both, so `client.sh` works unchanged.
+
+**Multi-node (the benchmark setup): one instance per node, behind vLLM's router.** The first
+`PREFILL_NODES` nodes each run a prefill instance (TP4, `kv_producer`), the rest a decode instance
+(TP4, `kv_consumer`). Node 0 also runs [vLLM's router](https://github.com/vllm-project/router)
+(`vllm-router --vllm-pd-disaggregation`) with the `kv_aware` policy on both stages: every instance
+publishes KV-cache events (ZMQ, ports 5557 / 5558) so the router scores prefill instances by prefix
+reuse and load, and decode instances by load.
+
+1. Build the router once (PyPI's newest aarch64 wheel, 0.1.17, predates the P/D KV events and hybrid
+   layouts this needs; v0.1.18 has them). Inside the vLLM container on a compute node, from the repo
+   root (~10 min; installs Rust under the job's scratch):
+
+   ```bash
+   bash tools/vllm-router/build.sh v0.1.18     # -> tools/vllm-router/v0.1.18/vllm-router
+   ```
+
+2. Run a config with `FRAMEWORK=vllm` and the node split; `NODES` is the total (vLLM PD does not add
+   prefill nodes the way mcore PD does):
+
+   ```bash
+   # nano-3.5: 1 prefill node + 1 decode node, greedy sanity prompts
+   inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm NODES=2 PREFILL_NODES=1
+   ```
+
+**Single node (smoke tests):** with `NODES=1`, a prefill instance runs on the first `PREFILL_GPUS`
+GPUs (default 2) and a decode instance on the rest, and `server/vllm_pd_proxy.py` (round-robin, no
+router needed) fronts them:
+
+```bash
+inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm
+```
+
+Knobs (see the top of `server/launch_vllm.sh`): `PREFILL_NODES`, `PREFILL_GPUS`,
+`ROUTER_PREFILL_POLICY` / `ROUTER_DECODE_POLICY` (default `kv_aware`; `round_robin` etc.),
+`ROUTER_LOG_LEVEL`, `VLLM_ROUTER_BIN`, `PD_BLOCK_SIZE` (default 128), `PREFIX_CACHING`. Logs:
+`server_prefill_node<N>.log`, `server_decode_node<N>.log` and `router.log` (single node:
+`server_prefill.log`, `server_decode.log`, `proxy.log`); the decode log's `KV Transfer metrics`
+lines count the NIXL transfers.
+
+Settings the hybrid Mamba transfer needs (all set by the launcher; vLLM >= 0.20, tested on 0.32):
+- `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both instances, even at equal P/D TP (without it vLLM 0.32
+  fails at startup: "3-read Mamba conv transfer requires DS conv state layout").
+- `--no-disable-hybrid-kv-cache-manager` and the same `--block-size` on both instances.
+- `UCX_TLS` unset (the cluster's `tcp` keeps NIXL off the GPU transports) and
+  `VLLM_NIXL_SIDE_CHANNEL_HOST` = the node's hostname.
+- For the router's `kv_aware` policy: `--prefix-caching-hash-algo sha256_cbor`,
+  `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and `--kv-events-config` on every instance.
+
+For `kv_aware` to credit cached prefixes on Nemotron, node 0 configures the router after the
+instances are up:
+- **Block size.** The router hashes prompts in vLLM's prefix-hash block size, which for a hybrid
+  model is not `--block-size`: vLLM raises the attention block size until a page holds a Mamba state
+  (1152 tokens on nano-3.5). Node 0 reads it from each instance's `vllm:cache_config_info` metric
+  (saved as `cache_config_<rank>_<role>.txt`).
+- **Layout.** The router credits an instance only once it has verified its cache identity, which
+  takes a `--kv-hybrid-layout`: hash block size and seed (`vllm-none-hash`, vLLM's default without
+  `PYTHONHASHSEED`), and the KV cache groups in vLLM's order. For Nemotron those are the Mamba
+  layers split into groups of the attention-layer count, then one full-attention group (nano: 4 +
+  1), with block sizes from vLLM's `kv cache group sizes (...)` log line. Node 0 writes it as
+  `router_kv_layout.json`; `ROUTER_KV_LAYOUT=<file>` replaces it.
+- **Tokenization.** The router tokenizes text and chat requests through each instance's
+  `/v1/*/render` endpoint, which vLLM serves only with `--enable-scale-out` (otherwise 403 and the
+  router falls back with `preparation_rejected`).
+
+`CLIENT=prefix_probe` (`server/prefix_probe.py`) checks the routing: 5 multi-turn conversations, one
+request at a time, each attributed to the prefill instance whose counters moved. On nano-3.5 (2
+prefill + 1 decode nodes), `kv_aware` keeps 20/20 later turns on their conversation's instance at an
+80% prefix-cache hit rate (`credited_prefix_tokens` in `router.log` equal to vLLM's hits);
+`round_robin` keeps 0/20 at 55%.
+
+Limitations: one TP4 instance per node (Ultra v3's TP8 instances, which span two nodes, are not
+wired up yet).
 
 ## Steady-state MATH workflow
 

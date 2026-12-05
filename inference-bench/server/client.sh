@@ -103,6 +103,12 @@ if [ "${CLIENT:-steady}" == "sanity" ]; then
     # Greedy prompts with checkable answers, alone and in a concurrent batch.
     python3 -u inference-bench/server/sanity.py --server "${SERVER}" 2>&1 | tee "${EXP_DIR}/bench.log"
     status=${PIPESTATUS[0]}
+elif [ "${CLIENT:-steady}" == "prefix_probe" ]; then
+    # vLLM P/D (launch_vllm.sh PD=1, multi-node): multi-turn conversations, one request at a
+    # time; does the router keep each conversation on the prefill instance that caches it?
+    python3 -u inference-bench/server/prefix_probe.py --server "${SERVER}" --exp-dir "${EXP_DIR}" \
+        --out "${EXP_DIR}/prefix_probe.jsonl" 2>&1 | tee "${EXP_DIR}/bench.log"
+    status=${PIPESTATUS[0]}
 elif [ "${CLIENT:-steady}" == "inferencex" ]; then
     # InferenceX-style random-token load: BENCH concurrency levels, IX_PROMPTS_PER_CONC x c
     # requests each at fixed IX_ISL / IX_OSL (lengths in [IX_RANGE_RATIO x len, len]), ignore_eos.
