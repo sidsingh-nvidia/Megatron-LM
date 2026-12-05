@@ -126,9 +126,30 @@ Settings the hybrid Mamba transfer needs (all set by the launcher; vLLM >= 0.20,
 - For the router's `kv_aware` policy: `--prefix-caching-hash-algo sha256_cbor`,
   `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and `--kv-events-config` on every instance.
 
+For `kv_aware` to credit cached prefixes on Nemotron, node 0 configures the router after the
+instances are up:
+- **Block size.** The router hashes prompts in vLLM's prefix-hash block size, which for a hybrid
+  model is not `--block-size`: vLLM raises the attention block size until a page holds a Mamba state
+  (1152 tokens on nano-3.5). Node 0 reads it from each instance's `vllm:cache_config_info` metric
+  (saved as `cache_config_<rank>_<role>.txt`).
+- **Layout.** The router credits an instance only once it has verified its cache identity, which
+  takes a `--kv-hybrid-layout`: hash block size and seed (`vllm-none-hash`, vLLM's default without
+  `PYTHONHASHSEED`), and the KV cache groups in vLLM's order. For Nemotron those are the Mamba
+  layers split into groups of the attention-layer count, then one full-attention group (nano: 4 +
+  1), with block sizes from vLLM's `kv cache group sizes (...)` log line. Node 0 writes it as
+  `router_kv_layout.json`; `ROUTER_KV_LAYOUT=<file>` replaces it.
+- **Tokenization.** The router tokenizes text and chat requests through each instance's
+  `/v1/*/render` endpoint, which vLLM serves only with `--enable-scale-out` (otherwise 403 and the
+  router falls back with `preparation_rejected`).
+
+`CLIENT=prefix_probe` (`server/prefix_probe.py`) checks the routing: 5 multi-turn conversations, one
+request at a time, each attributed to the prefill instance whose counters moved. On nano-3.5 (2
+prefill + 1 decode nodes), `kv_aware` keeps 20/20 later turns on their conversation's instance at an
+80% prefix-cache hit rate (`credited_prefix_tokens` in `router.log` equal to vLLM's hits);
+`round_robin` keeps 0/20 at 55%.
+
 Limitations: one TP4 instance per node (Ultra v3's TP8 instances, which span two nodes, are not
-wired up yet), and without a `--kv-hybrid-layout` file the router models each instance's cache as
-full attention, so its prefix-reuse estimates ignore the Mamba layers' block alignment.
+wired up yet).
 
 ## Steady-state MATH workflow
 

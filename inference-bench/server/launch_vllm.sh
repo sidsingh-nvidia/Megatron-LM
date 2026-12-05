@@ -233,7 +233,7 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     # Full 32-byte block hashes in the KV events, as the router's kv_aware policy computes them.
     export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
     PORT=8000
-    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
+    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}'
     PD_ARGS=(
         --data-parallel-size 1 --tensor-parallel-size 4 --port "${PORT}"
         --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"${KV_ROLE}\"}"
@@ -241,6 +241,10 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         --block-size "${PD_BLOCK_SIZE:-128}"
         --prefix-caching-hash-algo sha256_cbor
         --kv-events-config "${EVENTS}"
+        # The router's kv_aware policy tokenizes each text / chat request through the instances'
+        # /v1/*/render endpoints, which vLLM serves only with --enable-scale-out (403 otherwise:
+        # the router then falls back with "preparation_rejected" and credits no cached prefix).
+        --enable-scale-out
     )
     LOG="${SCRATCH}/server_${ROLE}_node${NODE_RANK}.log"
     trap 'exit 0' TERM
@@ -258,29 +262,81 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         exit 1
     fi
 
-    # Node 0: config, router, readiness.
+    # Node 0: wait for every instance, read its cache layout, then start the router.
     until [ "$(ls "${EXP_DIR}/pd_nodes" | wc -l)" -ge "${NUM_NODES}" ]; do sleep 2; done
+    for f in "${EXP_DIR}"/pd_nodes/*; do
+        until curl -sf "http://$(cat "$f"):${PORT}/health" > /dev/null; do
+            kill -0 "${SERVER_PID}" 2>/dev/null && [ ! -f "${EXP_DIR}/server_failed" ] || {
+                echo "An instance exited during startup; see ${EXP_DIR}"
+                touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
+            sleep 5
+        done
+        # vLLM's cache config as the router sees it (vllm:cache_config_info): block sizes, hash
+        # block size, Mamba cache mode. Saved per instance for the record.
+        curl -sf "http://$(cat "$f"):${PORT}/metrics" | grep '^vllm:cache_config_info' \
+            > "${EXP_DIR}/cache_config_$(basename "$f").txt"
+    done
+    # The KV events hash prompt blocks of vLLM's prefix-hash block size, which for a hybrid model
+    # is not --block-size: vLLM raises the attention block size until a page holds a Mamba state
+    # (1152 tokens on nano-3.5). Take it from a prefill instance's cache config.
+    label() { sed -n "s/.*[{,]$1=\"\\([0-9]*\\)\".*/\\1/p" "$2" | head -1; }
+    CFG=$(ls "${EXP_DIR}"/cache_config_*_prefill.txt | head -1)
+    HASH_BLOCK=$(label hash_block_size "${CFG}")
+    [ -n "${HASH_BLOCK}" ] || HASH_BLOCK=$(label block_size "${CFG}")
     ROUTER_ARGS=(--vllm-pd-disaggregation --host 0.0.0.0 --port 5000 --kv-connector nixl
                  --prefill-policy "${ROUTER_PREFILL_POLICY:-kv_aware}"
                  --decode-policy "${ROUTER_DECODE_POLICY:-kv_aware}"
-                 --kv-event-block-size "${PD_BLOCK_SIZE:-128}"
+                 --kv-event-block-size "${HASH_BLOCK:-${PD_BLOCK_SIZE:-128}}"
                  --worker-startup-timeout-secs 3600 --request-timeout-secs 21600
                  # The router's default admission cap (--max-concurrent-requests 32768, a token
                  # bucket refilled at that rate per second) never binds at our loads; past it,
                  # requests would wait in a 100-slot queue for up to 60 s, then fail.
                  --log-level "${ROUTER_LOG_LEVEL:-info}")
+    # The router credits a cached prefix only on instances whose cache identity it has verified,
+    # which takes a layout: the prefix-hash block size and seed, and the KV cache groups in vLLM's
+    # order. Nemotron's groups (vLLM's "kv cache group sizes (...)" log line) are the Mamba layers
+    # split into groups of the attention-layer count, then one full-attention group: Mamba comes
+    # first in the layer order. ROUTER_KV_LAYOUT replaces the generated layout with a file.
+    GROUP_BLOCKS=$(sed -n 's/.*kv cache group sizes (\([0-9, ]*\)).*/\1/p' "${LOG}" | head -1 | tr -d ' ')
+    LAYOUT=${ROUTER_KV_LAYOUT:-${EXP_DIR}/router_kv_layout.json}
+    LAYOUT_URLS=()
+    for f in "${EXP_DIR}"/pd_nodes/*; do
+        case "$f" in *_prefill) policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;; *) policy=${ROUTER_DECODE_POLICY:-kv_aware} ;; esac
+        [ "${policy}" == "kv_aware" ] && LAYOUT_URLS+=("http://$(cat "$f"):${PORT}")
+    done
+    if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ -n "${GROUP_BLOCKS}" ] && [ "${#LAYOUT_URLS[@]}" -gt 0 ]; then
+        python3 - "${LAYOUT}" "${HF_MODEL}" "${HASH_BLOCK}" "${GROUP_BLOCKS}" "${PYTHONHASHSEED:-vllm-none-hash}" \
+            "${LAYOUT_URLS[@]}" <<'PY'
+import json, sys
+out, model, hash_block, blocks, seed, *urls = sys.argv[1:]
+blocks = [int(b) for b in blocks.split(",") if b]
+groups = [{"kind": "mamba", "block_size": b, "mamba_cache_mode": "align"} for b in blocks[:-1]]
+groups.append({"kind": "full_attention", "block_size": blocks[-1]})
+rank = {"rank": 0, "model": model, "hash_block_size": int(hash_block), "hash_seed": seed,
+        "partial_hash_hits": False, "speculative_tokens": 0, "groups": groups}
+json.dump({url: {"ranks": [rank]} for url in urls}, open(out, "w"), indent=1)
+PY
+    fi
+    [ -s "${LAYOUT}" ] && ROUTER_ARGS+=(--kv-hybrid-layout "${LAYOUT}")
+    # --kv-event-topic (below) needs the served model too.
+    [ "${#LAYOUT_URLS[@]}" -gt 0 ] && ROUTER_ARGS+=(--kv-event-model "${HF_MODEL}")
     for f in "${EXP_DIR}"/pd_nodes/*; do
         host=$(cat "$f"); url="http://${host}:${PORT}"
-        case "$f" in *_prefill) ROUTER_ARGS+=(--prefill "${url}") ;; *) ROUTER_ARGS+=(--decode "${url}") ;; esac
-        # Every instance's KV events (live + replay), for prefix-reuse and load scoring.
-        ROUTER_ARGS+=(--pd-kv-events "${url}=tcp://${host}:5557"
-                      --kv-event-replay-source "${url}=tcp://${host}:5558")
+        case "$f" in
+            *_prefill) ROUTER_ARGS+=(--prefill "${url}"); policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;;
+            *) ROUTER_ARGS+=(--decode "${url}"); policy=${ROUTER_DECODE_POLICY:-kv_aware} ;;
+        esac
+        # KV events (live + replay) for prefix-reuse and load scoring; the router accepts them only
+        # for a stage whose policy is kv_aware.
+        [ "${policy}" == "kv_aware" ] && ROUTER_ARGS+=(--pd-kv-events "${url}=tcp://${host}:5557"
+                                                       --kv-event-replay-source "${url}=tcp://${host}:5558"
+                                                       --kv-event-topic "${url}=kv-events")
     done
     cat > "${EXP_DIR}/config.env" <<EOF
 EXP_NAME=${EXP_NAME:-run}
 SLURM_JOB_ID=${SLURM_JOB_ID}
 TOKENIZER=${HF_MODEL}
-FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} PD=1 PREFILL_NODES=${P_NODES} PREFILL_TP=4 DECODE_TP=4 PREFIX_CACHING=${PREFIX_CACHING:-1} ROUTER=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router} ROUTER_PREFILL_POLICY=${ROUTER_PREFILL_POLICY:-kv_aware} ROUTER_DECODE_POLICY=${ROUTER_DECODE_POLICY:-kv_aware} PROFILE=${PROFILE:-0}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} PD=1 PREFILL_NODES=${P_NODES} PREFILL_TP=4 DECODE_TP=4 PREFIX_CACHING=${PREFIX_CACHING:-1} ROUTER=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router} ROUTER_PREFILL_POLICY=${ROUTER_PREFILL_POLICY:-kv_aware} ROUTER_DECODE_POLICY=${ROUTER_DECODE_POLICY:-kv_aware} ROUTER_KV_BLOCK=${HASH_BLOCK} ROUTER_KV_LAYOUT=${ROUTER_KV_LAYOUT:-} PROFILE=${PROFILE:-0}
 CMD=vllm serve ${ARGS[*]} ${PD_ARGS[*]}
 ROUTER_CMD=vllm-router ${ROUTER_ARGS[*]}
 EOF
@@ -289,16 +345,6 @@ EOF
                                 touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
     "${ROUTER_BIN}" "${ROUTER_ARGS[@]}" > "${SCRATCH}/router.log" 2>&1 &
     ROUTER_PID=$!
-    # Ready once every instance serves and the router answers.
-    for f in "${EXP_DIR}"/pd_nodes/*; do
-        until curl -sf "http://$(cat "$f"):${PORT}/health" > /dev/null; do
-            kill -0 "${SERVER_PID}" 2>/dev/null && kill -0 "${ROUTER_PID}" 2>/dev/null && \
-                [ ! -f "${EXP_DIR}/server_failed" ] || {
-                echo "An instance or the router exited during startup; see ${EXP_DIR}"
-                touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
-            sleep 5
-        done
-    done
     until curl -sf localhost:5000/v1/models > /dev/null; do
         kill -0 "${ROUTER_PID}" 2>/dev/null || { echo "Router exited; see ${EXP_DIR}/router.log"
                                                  touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"; exit 1; }
