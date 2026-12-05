@@ -80,6 +80,24 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         "that free to apply, falling back to 0 if neither is set.",
     )
     group.add_argument(
+        "--inference-prefill-grouped-gemm-backend",
+        type=str,
+        default="trtllm_bf16_routed",
+        choices=["vllm", "flashinfer", "torch", "trtllm_bf16_routed"],
+        help="Routed-expert grouped GEMM of a PD prefill pool; the decode pool (and an "
+        "aggregated server) runs --inference-grouped-gemm-backend.",
+    )
+    group.add_argument(
+        "--inference-prefill-max-requests",
+        type=int,
+        default=None,
+        help="Request capacity of a PD prefill pool (a multiple of its TP size); it also sizes "
+        "the pool's Mamba state memory, overriding --inference-dynamic-batching-mamba-memory-ratio. "
+        "The decode pool (and an aggregated server) uses --inference-dynamic-batching-max-requests. "
+        "Prefill CUDA graphs are captured at this request count, so a small value avoids "
+        "padding per-request work (Mamba state gathers, SSD scan) to a large capacity.",
+    )
+    group.add_argument(
         "--eval-mode",
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
@@ -95,10 +113,10 @@ def _build_model_and_inference_config(args):
         shards = build_inference_pg_collections_for_shards(world_size, args.inference_shards)
         local_shard = next(shard for shard in shards if shard.pg_collection is not None)
         if local_shard.spec.role == "prefill":
-            # Prefill pools run the vLLM grouped GEMM (the context pins its token-count hint to
-            # the full buffer height, i.e. its throughput config); the configured backend (e.g.
-            # trtllm_bf16_routed with per-step EP row bounds) serves the decode pool.
-            args.inference_grouped_gemm_backend = "vllm"
+            # Prefill pools run --inference-prefill-grouped-gemm-backend (default: the TRT-LLM
+            # routed MoE, which is ~2.7x the vLLM kernel's throughput at a full prefill step's
+            # gathered rows); --inference-grouped-gemm-backend serves the decode pool.
+            args.inference_grouped_gemm_backend = args.inference_prefill_grouped_gemm_backend
         model = get_model_for_inference(
             pg_collection=local_shard.pg_collection,
             checkpoint_group=local_shard.process_group,
@@ -112,6 +130,11 @@ def _build_model_and_inference_config(args):
             # dummy forward (the EP consensus counted the request as work) before the hand-off
             # reply goes out.
             inference_config.async_sched_mode = AsyncScheduleMode.LEGACY
+            if args.inference_prefill_max_requests is not None:
+                # Size the recurrent-state pool for exactly this many requests (the rest of the
+                # buffer goes to KV blocks) instead of by --inference-dynamic-batching-mamba-memory-ratio.
+                inference_config.max_requests = args.inference_prefill_max_requests
+                inference_config.mamba_memory_ratio = None
         return model, inference_config
 
     model = get_model_for_inference()

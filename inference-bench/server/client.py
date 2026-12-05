@@ -9,7 +9,10 @@ Prompts:
   --dataset gsm8k     GSM8K test questions (~100 tokens each, via HF datasets).
   --dataset sharegpt  ShareGPT prompts from --sharegpt-path (<= 1024 tokens each); --min-isl
                       keeps only prompts with at least that many tokens.
-  --isl N             joins consecutive prompts into ~N-token prompts (any dataset).
+  --dataset swe       real SWE-agent conversations: the trajectories (*.traj.json) under --swe-trajs,
+                      chat-templated with --tokenizer; needs --exact-isls, and each request is the
+                      first N tokens of a different conversation of at least N tokens.
+  --isl N             joins consecutive prompts into ~N-token prompts (gsm8k / sharegpt).
   --exact-isls N ...  sends prompts of exactly N token ids each (needs --tokenizer): the dataset
                       text is tokenized into one stream and cut into N-token slices. Sweeps
                       every N for every batch size; with batch size 1, each request is one
@@ -55,6 +58,35 @@ def load_prompts(dataset, isl, min_isl, sharegpt_path):
             prompts.append("\n\n".join(current))
             current = []
     return prompts
+
+
+def swe_conversations(traj_dir, tokenizer_path, min_tokens, needed):
+    """Token ids of up to `needed` chat-templated SWE-agent conversations of >= min_tokens each.
+
+    Tool results go in as user turns, so the chat template needs no tool-call schema; the text
+    is the agents' real system prompt, issue, commands, outputs and replies."""
+    import glob
+    import os
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    convs = []
+    for path in sorted(glob.glob(os.path.join(traj_dir, "**", "*.traj.json"), recursive=True)):
+        messages = [
+            {"role": "user" if m["role"] == "tool" else m["role"], "content": str(m.get("content") or "")}
+            for m in json.load(open(path))["messages"]
+        ]
+        # Template to text, then encode: apply_chat_template(tokenize=True) returns a
+        # BatchEncoding on some transformers versions.
+        text = tokenizer.apply_chat_template(messages, tokenize=False)
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        if len(ids) >= min_tokens:
+            convs.append(ids)
+            if len(convs) == needed:
+                break
+    assert convs, f"no conversation of >= {min_tokens} tokens under {traj_dir}"
+    return convs
 
 
 def token_stream(prompts, tokenizer_path, needed):
@@ -130,7 +162,8 @@ def main():
     parser.add_argument("--server", default="http://localhost:5000")
     parser.add_argument("--batch-sizes", type=int, nargs="+", required=True)
     parser.add_argument("--osl", type=int, default=1024)
-    parser.add_argument("--dataset", choices=["gsm8k", "sharegpt"], default="gsm8k")
+    parser.add_argument("--dataset", choices=["gsm8k", "sharegpt", "swe"], default="gsm8k")
+    parser.add_argument("--swe-trajs", default=None, help="swe: directory searched for *.traj.json")
     parser.add_argument("--sharegpt-path", default=SHAREGPT_PATH)
     parser.add_argument("--min-isl", type=int, default=0, help="sharegpt: min prompt tokens")
     parser.add_argument("--isl", type=int, default=0, help="join prompts to ~isl tokens (0 = off)")
@@ -150,11 +183,19 @@ def main():
     parser.add_argument("--pause", type=float, default=0.0, help="seconds idle between batch sizes")
     args = parser.parse_args()
 
-    questions = load_prompts(args.dataset, args.isl, args.min_isl, args.sharegpt_path)
-    print(f"{len(questions)} prompts from {args.dataset}", flush=True)
     isls = args.exact_isls or [None]
-    stream = None
-    if args.exact_isls:
+    stream = convs = None
+    if args.dataset == "swe":
+        assert args.exact_isls and args.tokenizer and args.swe_trajs, \
+            "--dataset swe needs --exact-isls, --tokenizer and --swe-trajs"
+        n_requests = (args.warmup + args.iters) * sum(args.batch_sizes) * len(isls)
+        convs = swe_conversations(args.swe_trajs, args.tokenizer, max(isls), n_requests)
+        print(f"{len(convs)} SWE-agent conversations of >= {max(isls)} tokens "
+              f"({n_requests} requests)", flush=True)
+    else:
+        questions = load_prompts(args.dataset, args.isl, args.min_isl, args.sharegpt_path)
+        print(f"{len(questions)} prompts from {args.dataset}", flush=True)
+    if args.exact_isls and convs is None:
         assert args.tokenizer, "--exact-isls needs --tokenizer"
         n_requests = (args.warmup + args.iters) * sum(args.batch_sizes)
         stream = token_stream(questions, args.tokenizer, n_requests * max(isls) * len(isls))
@@ -165,7 +206,10 @@ def main():
 
     def next_prompts(isl, bs):
         nonlocal cursor
-        if isl is None:
+        if convs is not None:
+            prompts = [convs[(cursor + j) % len(convs)][:isl] for j in range(bs)]
+            cursor += bs
+        elif isl is None:
             prompts = [questions[(cursor + j) % len(questions)] for j in range(bs)]
             cursor += bs
         else:

@@ -1182,11 +1182,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     else torch.float32
                 ),
             )
-            if self._disagg_role == "prefill":
+            if self._disagg_role == "prefill" and not self._ep_moe_row_bound:
                 # A prefill pool runs large prefill batches: give the MoE grouped GEMM the full
                 # gathered-buffer height as its token-count hint every step, so the vLLM kernel
                 # always takes its large-batch (throughput) launch config. The GPU-side valid
-                # token count still bounds the work.
+                # token count still bounds the work. The TRT-LLM routed MoE's cost follows its
+                # host row bound, so it keeps the per-step EP bound instead.
                 NVLSAllGatherVDispatcher.set_host_rows_bound(
                     self.round_up_tokens(self.max_tokens)
                     // tp_size

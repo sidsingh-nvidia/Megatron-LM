@@ -93,7 +93,7 @@ TOKENIZER=$(sed -n 's/^TOKENIZER=//p' "${EXP_DIR}/config.env")
 echo "Client on $(hostname), server ${SERVER}"
 cat >> "${EXP_DIR}/config.env" <<EOF
 CLIENT_JOB=${SLURM_JOB_ID} CLIENT_HOST=$(hostname)
-BENCH=${BENCH} BENCH_DATASET=${BENCH_DATASET:-gsm8k} BENCH_MIN_ISL=${BENCH_MIN_ISL:-0} BENCH_ISL=${BENCH_ISL:-0} BENCH_EXACT_ISLS=${BENCH_EXACT_ISLS:-}
+BENCH=${BENCH} BENCH_DATASET=${BENCH_DATASET:-gsm8k} BENCH_MIN_ISL=${BENCH_MIN_ISL:-0} BENCH_ISL=${BENCH_ISL:-0} BENCH_EXACT_ISLS=${BENCH_EXACT_ISLS:-} BENCH_SWE_TRAJS=${BENCH_SWE_TRAJS:-}
 BENCH_OSL=${BENCH_OSL:-1024} BENCH_ITERS=${BENCH_ITERS:-3} BENCH_WARMUP=${BENCH_WARMUP:-1}
 EOF
 
@@ -141,6 +141,7 @@ else
         --server "${SERVER}" \
         --batch-sizes ${BENCH} \
         --dataset "${BENCH_DATASET:-gsm8k}" \
+        $([ -n "${BENCH_SWE_TRAJS:-}" ] && echo --swe-trajs "${BENCH_SWE_TRAJS}") \
         --min-isl "${BENCH_MIN_ISL:-0}" \
         --isl "${BENCH_ISL:-0}" \
         --exact-isls ${BENCH_EXACT_ISLS:-} --tokenizer "${TOKENIZER}" \
