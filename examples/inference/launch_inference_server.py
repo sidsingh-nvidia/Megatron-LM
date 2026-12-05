@@ -88,6 +88,16 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         "aggregated server) runs --inference-grouped-gemm-backend.",
     )
     group.add_argument(
+        "--inference-prefill-max-requests",
+        type=int,
+        default=None,
+        help="Request capacity of a PD prefill pool (a multiple of its TP size); it also sizes "
+        "the pool's Mamba state memory, overriding --inference-dynamic-batching-mamba-memory-ratio. "
+        "The decode pool (and an aggregated server) uses --inference-dynamic-batching-max-requests. "
+        "Prefill CUDA graphs are captured at this request count, so a small value avoids "
+        "padding per-request work (Mamba state gathers, SSD scan) to a large capacity.",
+    )
+    group.add_argument(
         "--eval-mode",
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
@@ -120,6 +130,11 @@ def _build_model_and_inference_config(args):
             # dummy forward (the EP consensus counted the request as work) before the hand-off
             # reply goes out.
             inference_config.async_sched_mode = AsyncScheduleMode.LEGACY
+            if args.inference_prefill_max_requests is not None:
+                # Size the recurrent-state pool for exactly this many requests (the rest of the
+                # buffer goes to KV blocks) instead of by --inference-dynamic-batching-mamba-memory-ratio.
+                inference_config.max_requests = args.inference_prefill_max_requests
+                inference_config.mamba_memory_ratio = None
         return model, inference_config
 
     model = get_model_for_inference()
