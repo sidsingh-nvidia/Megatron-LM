@@ -27,7 +27,7 @@
 #   NVLINK_AGRS     1 = EP dispatch / combine with MInf's NVLink-multicast all-gather-v /
 #                   reduce-scatter-v (vLLM backend nvlink_allgather_reducescatter, loaded as a plugin
 #                   from NVLINK_AGRS_PLUGIN over allgather_reducescatter); needs DP > 1  (default: 0)
-#   NVLINK_AGRS_PLUGIN  plugin directory (default: tmp/vllm-nvls/tools/nvlink_agrs_plugin)
+#   NVLINK_AGRS_PLUGIN  plugin directory (default: inference-bench/server/vllm_nvlink_agrs_plugin)
 #   SP_SHARED_TP    1 = keep the Nemotron-H shared expert TP-sharded under sequence-parallel MoE
 #                   (EP with TP > 1 and DP > 1) instead of replicated, via the vLLM general plugin
 #                   in SP_SHARED_TP_PLUGIN (default: inference-bench/server/vllm_sp_shared_tp_plugin)
@@ -97,7 +97,7 @@ fi
 # NVLINK_AGRS=1: the vLLM general plugin replaces allgather_reducescatter's all2all manager with
 # nvlink_allgather_reducescatter (the image's vLLM fixes the --all2all-backend choices at import).
 if [ "${NVLINK_AGRS:-0}" == "1" ]; then
-    NVLINK_AGRS_PLUGIN=${NVLINK_AGRS_PLUGIN:-${PWD}/tmp/vllm-nvls/tools/nvlink_agrs_plugin}
+    NVLINK_AGRS_PLUGIN=${NVLINK_AGRS_PLUGIN:-${PWD}/inference-bench/server/vllm_nvlink_agrs_plugin}
     [ -d "${NVLINK_AGRS_PLUGIN}" ] || { echo "NVLINK_AGRS=1: no plugin at ${NVLINK_AGRS_PLUGIN}"; exit 1; }
     export PYTHONPATH=${NVLINK_AGRS_PLUGIN}${PYTHONPATH:+:${PYTHONPATH}}
     export VLLM_NVLINK_AGRS=1
@@ -166,6 +166,12 @@ ARGS=(
     # it and skips EP communication (tokens replicated across TP; the TP all-reduce combines).
     --all2all-backend flashinfer_nvlink_one_sided
 )
+# Decode attention: FlashInfer's planned decode instead of its TRT-LLM-gen decode kernel, which
+# vLLM auto-selects on Blackwell. Under KV skew (one long request among short ones, common with
+# long reasoning outputs) the TRT-LLM-gen kernel slows down: the whole batch waits for the longest
+# context. On Ultra wide EP (BF16) planned decode lowered TPOT p50 by 4 / 6 / 13 % at 4 / 8 / 16
+# requests per GPU and raised it by 6 % at 2 per GPU.
+ARGS+=(--attention-config.use_trtllm_attention false)
 # NVLINK_AGRS=1 runs over allgather_reducescatter, whose manager the plugin replaces.
 [ "${NVLINK_AGRS:-0}" == "1" ] && ARGS+=(--all2all-backend allgather_reducescatter)
 [ "${PROFILE:-0}" == "1" ] && ARGS+=(--profiler-config.profiler cuda)
