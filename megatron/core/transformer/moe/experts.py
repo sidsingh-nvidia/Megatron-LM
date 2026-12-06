@@ -1487,8 +1487,12 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # A registered floating-point buffer would be cast by Module.bfloat16(),
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
-        # Both NVLink dispatchers combine out of the shared NVLS RSV buffer.
-        self._nvls_dispatcher = config.inference_moe_token_dispatcher_type in ('nvls', 'nvl_a2a')
+        # The NVLink dispatchers combine out of the shared NVLS RSV buffer.
+        self._nvls_dispatcher = config.inference_moe_token_dispatcher_type in (
+            'nvls',
+            'nvl_a2a',
+            'nvl_hybrid',
+        )
         # DeepEP delivers local expert ids and combines out of its own bf16 buffer.
         self._deepep_dispatcher = config.inference_moe_token_dispatcher_type == 'deepep'
         # TRT-LLM BlockMajorK copies of the expert weights, built with the concatenated ones.
@@ -1923,7 +1927,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
             # DeepEP: local expert ids (-1 elsewhere) on a receive buffer whose valid prefix
             # is the GPU-side received count; bound it by the EP-wide token sum and mask the
             # rest as expert -1. The output lands in the buffer DeepEP's combine reads.
-            num_experts, local_expert_offset = self.num_local_experts, 0
+            # Local ids 0..num_local_experts-1 read as global ids at offset 0. Keep the global
+            # expert count: the kernel requires top_k <= num_experts, which the local count
+            # breaks once EP leaves fewer local experts than top_k (Ultra EP32: 16 < 22).
+            local_expert_offset = 0
             out = DeepEPDispatcher._get_combine_input()
             real_token_count = InferenceAllGatherDispatcherBase._valid_tokens()
         else:

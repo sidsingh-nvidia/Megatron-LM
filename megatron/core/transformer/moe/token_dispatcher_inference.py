@@ -19,6 +19,11 @@ Four dispatchers are provided, selected via config.inference_moe_token_dispatche
     one of the token's experts, and combine pulls bf16 partials back from them. Shares
     the NVLS dispatcher's buffers and step metadata; requires a bf16 combine buffer.
 
+  NVLHybridDispatcher ('nvl_hybrid')
+    Chooses per step, on device, between 'nvls' (multicast dispatch, in-switch reduce combine)
+    and 'nvl_a2a' (unicast dispatch, pull combine): multicast while the EP-wide token count is
+    at most config.inference_moe_hybrid_threshold. Same buffers and requirements as 'nvl_a2a'.
+
   DeepEPDispatcher ('deepep')
     DeepEP (>= 2.5) dispatch/combine over NVLink in its non-expand layout: each rank receives
     a compact list of the tokens routed to it, and combine returns one bf16 partial per
@@ -43,6 +48,8 @@ from megatron.core.inference.communication.torch_symm_triton import (
     a2a_combine_v,
     a2a_dispatch_v,
     a2a_dispatch_v_2tensor,
+    hybrid_combine_v,
+    hybrid_dispatch_v,
     multimem_all_gatherv_2tensor,
     multimem_all_gatherv_3tensor,
     multimem_reduce_scatter_v,
@@ -342,11 +349,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     """
 
     # ── Class-level NVLS step metadata ───────────────────────────────────────────
-    # Packed [3] int32: [valid_tokens, rank_token_offset, ep_max_tokens].
+    # Packed [4] int32: [valid_tokens, rank_token_offset, ep_max_tokens, multicast]; the last is
+    # the hybrid dispatcher's per-step mode flag (unused by the other dispatchers).
     # Written in-place each step for stable CUDA graph addresses.
     # _valid_tokens_tensor on the base is pointed at _step_metadata[0:1] on first
     # init, so experts.py can read valid_tokens via the base class interface.
-    _step_metadata: Optional[torch.Tensor] = None  # [3] int32
+    _step_metadata: Optional[torch.Tensor] = None  # [4] int32
     _per_rank_worst_case_token_count: int = 2048  # round_up_tokens(max_tokens) // tp_size
 
     # [1] int32 view onto context.gpu_view.real_token_count. Fixed GPU address;
@@ -418,6 +426,10 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     @classmethod
     def _ep_max_tokens(cls) -> torch.Tensor:
         return cls._step_metadata[2:3]
+
+    @classmethod
+    def _multicast_flag(cls) -> torch.Tensor:
+        return cls._step_metadata[3:4]
 
     @classmethod
     def _delete_buffers(cls):
@@ -538,8 +550,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             )
 
         # Initialise step-metadata tensor and wire base class valid_tokens pointer.
-        cls._step_metadata = torch.zeros(3, dtype=torch.int32, device=device)
+        cls._step_metadata = torch.zeros(4, dtype=torch.int32, device=device)
         InferenceAllGatherDispatcherBase._valid_tokens_tensor = cls._step_metadata[0:1]
+
+    def _multicast_threshold(self) -> Optional[int]:
+        """The hybrid dispatcher's threshold for the step's multicast flag; None: no flag."""
+        return None
 
     def update_metadata(self, local_tokens: int) -> None:
         """Per-step metadata update; invoked from the first instance's token_dispatch.
@@ -565,6 +581,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             local_buf=cls._symm_metadata["tensor"],
             symm_mem_hdl=cls._symm_metadata["handle"],
             step_metadata=cls._step_metadata,
+            multicast_threshold=self._multicast_threshold(),
         )
         InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = host_rows
 
@@ -934,6 +951,106 @@ class NVLAllToAllVDispatcher(NVLSAllGatherVDispatcher):
             self._local_routing_map,
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
+            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+            num_local_experts=self.num_local_experts,
+        )
+        return output
+
+
+class NVLHybridDispatcher(NVLAllToAllVDispatcher):
+    """NVLink dispatcher that switches between multicast and unicast each step, on device.
+
+    Each step the metadata kernel sets a multicast flag (step_metadata[3]) on every rank to
+    valid_tokens <= config.inference_moe_hybrid_threshold, valid_tokens being the EP-wide token
+    count. While it is set, dispatch multicasts each hidden row to every rank and combine sums
+    the partials with an in-switch multimem.ld_reduce, as NVLSAllGatherVDispatcher does; above
+    the threshold it runs as NVLAllToAllVDispatcher (unicast to the token's destination ranks,
+    pull combine). Multicast costs one operation per row (low latency at small token counts);
+    unicast moves each row only to the ranks that need it (less traffic at large ones).
+
+    The flag is device-side and fixed-address, so one CUDA graph covers both modes. Routing is
+    multicast in both modes, and the expert backends write a zero row for every valid token
+    without a local expert, which the in-switch reduce needs. Buffers and requirements are
+    NVLAllToAllVDispatcher's (bf16 combine buffer, expert_tensor_parallel_size == 1).
+    """
+
+    def _multicast_threshold(self) -> Optional[int]:
+        return self.config.inference_moe_hybrid_threshold
+
+    def _dispatch_collective(self, agv_h, agv_r, agv_p, hidden_states, probs):
+        """Multicast or unicast the local hidden states; multicast the routing map and probs."""
+        self._local_routing_map = self.routing_map
+        hybrid_dispatch_v(
+            agv_h["tensor"],
+            agv_r["tensor"],
+            agv_p["tensor"],
+            hidden_states,
+            self.routing_map,
+            probs,
+            agv_h["handle"],
+            agv_r["handle"],
+            agv_p["handle"],
+            rank_token_offset=self._rank_token_offset(),
+            ep_max_tokens=self._ep_max_tokens(),
+            multicast=self._multicast_flag(),
+            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+            num_local_experts=self.num_local_experts,
+        )
+
+    def _dispatch_collective_packed(self, agv_h, agv_pk, hidden_states, packed):
+        """Multicast or unicast the local hidden states; multicast the packed routing."""
+        self._local_routing_map = packed
+        hybrid_dispatch_v(
+            agv_h["tensor"],
+            agv_pk["tensor"],
+            None,
+            hidden_states,
+            packed,
+            None,
+            agv_h["handle"],
+            agv_pk["handle"],
+            None,
+            rank_token_offset=self._rank_token_offset(),
+            ep_max_tokens=self._ep_max_tokens(),
+            multicast=self._multicast_flag(),
+            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+            num_local_experts=self.num_local_experts,
+        )
+
+    def token_combine(self, hidden_states):
+        """Sum each local token's partial outputs: in-switch reduce or pull, per the step's flag.
+
+        Args:
+            hidden_states: [global_max, hidden_size] expert outputs on this rank, with a zero
+                row for every valid token without a local expert.
+
+        Returns:
+            [local_tokens, hidden_size] bf16 local token outputs.
+        """
+        if self.tp_size * self.ep_size == 1:
+            return hidden_states.to(torch.bfloat16)
+
+        partial = self.__class__._symm_rsv
+        assert partial["tensor"].dtype == torch.bfloat16, (
+            "NVLHybridDispatcher needs a bf16 combine buffer "
+            "(inference_moe_combine_precision='bf16')."
+        )
+        if hidden_states is not partial["tensor"]:
+            partial["tensor"].copy_(hidden_states)
+        output = torch.empty(
+            self._local_tokens,
+            hidden_states.shape[1],
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
+        )
+        hybrid_combine_v(
+            output,
+            partial["tensor"],
+            partial["handle"],
+            self._local_routing_map,
+            rank_token_offset=self._rank_token_offset(),
+            ep_max_tokens=self._ep_max_tokens(),
+            multicast=self._multicast_flag(),
             per_rank_max_tokens=self._per_rank_worst_case_token_count,
             num_local_experts=self.num_local_experts,
         )

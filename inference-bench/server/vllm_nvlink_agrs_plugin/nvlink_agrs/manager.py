@@ -42,6 +42,14 @@ Environment knobs (all optional):
   Megatron (``ep_collectives_max_num_blocks``: 4 blocks/SM up to EP 8, else 1).
 * ``VLLM_NVLINK_AGRS_METADATA_EVERY_LAYER=1``: refresh the token-count metadata
   in every MoE layer instead of once per forward pass.
+* ``VLLM_NVLINK_AGRS_HYBRID_THRESHOLD``: run Megatron's ``nvl_hybrid`` dispatcher instead.
+  Each forward pass the metadata kernel sets a device flag to (EP-wide token count <= threshold).
+  While it is set, dispatch and combine run as above (multicast, in-switch reduce); above the
+  threshold each hidden row is stored only to the ranks holding one of the token's experts and
+  combine pulls each local token's partial rows from those ranks, summed in fp32 (unicast).
+  Needs the routing before dispatch, so the plugin selects the modular TRT-LLM BF16 experts
+  (``dispatch``) instead of the monolithic ones (``dispatch_router_logits``), bf16 expert
+  outputs, and linear expert placement.
 """
 
 from __future__ import annotations
@@ -59,6 +67,8 @@ from vllm.logger import init_logger
 
 from ..all2all import AgRsAll2AllManager
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG, ep_collectives_max_num_blocks
+from .barrier import BARRIER_STATE_BYTES, register_barrier_state
+from .hybrid_v import hybrid_combine_v, hybrid_dispatch_v
 from .metadata import fused_metadata_update
 from .variable_collectives import (
     multimem_all_gather_v,
@@ -70,6 +80,14 @@ from .variable_collectives import (
 logger = init_logger(__name__)
 
 _ALIGN = 16
+
+
+def _num_routed_experts(hf_config) -> int:
+    for name in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts"):
+        value = getattr(hf_config, name, None)
+        if isinstance(value, int) and value > 0:
+            return value
+    raise RuntimeError("nvlink_allgather_reducescatter hybrid: no routed expert count in the HF config")
 
 
 def _round_up(x: int, m: int) -> int:
@@ -109,15 +127,21 @@ def _symm_alloc(nbytes: int, group: dist.ProcessGroup) -> tuple[torch.Tensor, An
         except Exception:  # deprecated / no-op on newer torch
             pass
     _ensure_signal_pad_size(group.size())
-    buf = symm_mem.empty(_round_up(max(nbytes, _ALIGN), _ALIGN), dtype=torch.uint8,
-                         device="cuda")
+    # Data in [0, numel), then the (zeroed) state of the symm_mem_sync_start / _end barriers, as
+    # Megatron's SymmetricMemoryBuffer lays it out.
+    numel = _round_up(max(nbytes, _ALIGN), _ALIGN)
+    buf = symm_mem.empty(numel + BARRIER_STATE_BYTES, dtype=torch.uint8, device="cuda")
     hdl = symm_mem.rendezvous(buf, group)
     if hdl is None or not getattr(hdl, "multicast_ptr", 0):
         raise RuntimeError(
             "nvlink_allgather_reducescatter: symmetric memory has no multicast support on this group; "
             "the NVLS dispatcher needs Hopper+ GPUs in one NVLink domain."
         )
-    return buf, hdl
+    buf[numel:].zero_()
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    register_barrier_state(hdl, numel)
+    return buf[:numel], hdl
 
 
 @dataclass
@@ -128,7 +152,8 @@ class _GroupState:
     rank: int
     world_size: int
     per_rank_max: int
-    # [3] int32: [total tokens, this rank's row offset, max tokens over ranks].
+    # [4] int32: [total tokens, this rank's row offset, max tokens over ranks, multicast flag
+    # (hybrid only)].
     step_metadata: torch.Tensor
     meta_buf: torch.Tensor
     meta_hdl: Any
@@ -136,6 +161,8 @@ class _GroupState:
     buffers: dict = field(default_factory=dict)
     last_ctx: Any = None
     last_local_tokens: int = -1
+    # Hybrid: the last dispatch's local topk ids (int64), which the combine pulls by.
+    local_ids: torch.Tensor | None = None
 
     @property
     def global_max(self) -> int:
@@ -146,6 +173,9 @@ class _GroupState:
 
     def ep_max_tokens(self) -> torch.Tensor:
         return self.step_metadata[2:3]
+
+    def multicast_flag(self) -> torch.Tensor:
+        return self.step_metadata[3:4]
 
     def buffer(self, role: str, row_bytes: int) -> tuple[torch.Tensor, Any]:
         key = (role, row_bytes)
@@ -186,10 +216,24 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             os.environ.get("VLLM_NVLINK_AGRS_METADATA_EVERY_LAYER", "0") == "1")
         self._max_blocks_env = os.environ.get("VLLM_NVLINK_AGRS_MAX_BLOCKS")
         self._states: dict[str, _GroupState] = {}
+        threshold = os.environ.get("VLLM_NVLINK_AGRS_HYBRID_THRESHOLD")
+        self.hybrid_threshold = int(threshold) if threshold else None
+        self.num_experts = None
+        if self.hybrid_threshold is not None:
+            assert self.combine_dtype_mode != "fp32", "the hybrid combine is bf16 only"
+            parallel_config = vllm_config.parallel_config
+            placement = getattr(parallel_config, "expert_placement_strategy", "linear")
+            assert placement == "linear", (
+                f"the hybrid dispatcher maps expert e to rank e // local experts; "
+                f"expert_placement_strategy={placement!r}")
+            assert not getattr(parallel_config, "enable_eplb", False), "no EPLB with the hybrid"
+            self.num_experts = _num_routed_experts(vllm_config.model_config.hf_text_config)
         logger.info(
             "Using nvlink_allgather_reducescatter all2all manager (Megatron-Core inference NVLS "
-            "AllGather-V / ReduceScatter-V), max %d tokens per rank, combine "
-            "dtype %s.", self.per_rank_max, self.combine_dtype_mode,
+            "AllGather-V / ReduceScatter-V%s), max %d tokens per rank, combine dtype %s.",
+            "" if self.hybrid_threshold is None else
+            f", nvl_hybrid: unicast above {self.hybrid_threshold} EP-wide tokens",
+            self.per_rank_max, self.combine_dtype_mode,
         )
 
     # ── State ─────────────────────────────────────────────────────────────────
@@ -217,7 +261,7 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             rank=comm_group.rank_in_group,
             world_size=world_size,
             per_rank_max=self.per_rank_max,
-            step_metadata=torch.zeros(3, dtype=torch.int32, device="cuda"),
+            step_metadata=torch.zeros(4, dtype=torch.int32, device="cuda"),
             meta_buf=meta_buf[: world_size * 4].view(torch.int32),
             meta_hdl=meta_hdl,
         )
@@ -249,6 +293,7 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             local_buf=st.meta_buf,
             symm_mem_hdl=st.meta_hdl,
             step_metadata=st.step_metadata,
+            multicast_threshold=self.hybrid_threshold,
         )
         # Strong reference: an id() could be reused by the next context.
         st.last_ctx = ctx
@@ -352,11 +397,53 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
         if st is None:
             return super().dispatch(hidden_states, topk_weights, topk_ids,
                                     is_sequence_parallel, extra_tensors)
+        if self.hybrid_threshold is not None:
+            return self._hybrid_dispatch(st, total, hidden_states, topk_weights, topk_ids,
+                                         extra_tensors)
         tensors = [hidden_states, topk_weights, topk_ids] + list(extra_tensors or [])
         out = self._gather(st, tensors, total, role="d")
         if extra_tensors is None:
             return out[0], out[1], out[2]
         return out[0], out[1], out[2], out[3:]
+
+    def _num_local_experts(self, st: _GroupState) -> int:
+        assert self.num_experts % st.world_size == 0, (self.num_experts, st.world_size)
+        return self.num_experts // st.world_size
+
+    def _hybrid_dispatch(self, st, total, hidden_states, topk_weights, topk_ids, extra_tensors):
+        """Multicast or unicast the hidden rows (device flag); multicast the routing."""
+        local, hidden = hidden_states.shape
+        topk = topk_ids.shape[1]
+        # The kernel copies 16-byte packs, so any dtype works: bf16, or rows quantized before
+        # dispatch (e.g. MXFP8 for TRT-LLM MXFP4 experts; their scales go as extra tensors).
+        assert (hidden * hidden_states.element_size()) % 16 == 0, (
+            "hybrid dispatch: hidden rows must be a multiple of 16 bytes")
+        ids = topk_ids.to(torch.int64).contiguous()
+        weights = topk_weights.contiguous()
+        assert weights.shape == ids.shape and (topk * weights.element_size()) % 8 == 0, (
+            "hybrid dispatch: topk weights rows must be 8-byte aligned")
+
+        def view(role, t):
+            row_bytes = t.shape[1] * t.element_size()
+            buf, hdl = st.buffer(role, row_bytes)
+            return buf[: row_bytes * st.global_max].view(t.dtype).view(st.global_max, t.shape[1]), hdl
+
+        out_h, hdl_h = view("hh", hidden_states.contiguous())
+        out_i, hdl_i = view("hi", ids)
+        out_w, hdl_w = view("hw", weights)
+        hybrid_dispatch_v(
+            out_h, out_i, out_w, hidden_states.contiguous(), ids, weights, hdl_h, hdl_i, hdl_w,
+            rank_token_offset=st.rank_token_offset(),
+            ep_max_tokens=st.ep_max_tokens(),
+            multicast=st.multicast_flag(),
+            per_rank_max_tokens=st.per_rank_max,
+            num_local_experts=self._num_local_experts(st),
+        )
+        st.local_ids = ids
+        out = [out_h[:total], out_w[:total], out_i[:total].to(topk_ids.dtype)]
+        if extra_tensors is None:
+            return tuple(out)
+        return (*out, self._gather(st, list(extra_tensors), total, role="dx"))
 
     # ── Combine ───────────────────────────────────────────────────────────────
 
@@ -420,6 +507,23 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
                   and output.data_ptr() % _ALIGN == 0)
         out = output if direct else torch.empty(
             (local, hidden), dtype=rdtype, device=output.device)
+        if self.hybrid_threshold is not None:
+            assert rdtype == torch.bfloat16, "the hybrid combine is bf16 only"
+            assert st.local_ids is not None and st.local_ids.shape[0] == local
+            hybrid_combine_v(
+                out.view(local, hidden),
+                rsv,
+                hdl,
+                st.local_ids,
+                rank_token_offset=st.rank_token_offset(),
+                ep_max_tokens=st.ep_max_tokens(),
+                multicast=st.multicast_flag(),
+                per_rank_max_tokens=st.per_rank_max,
+                num_local_experts=self._num_local_experts(st),
+            )
+            if not direct:
+                output.copy_(out.view(output.shape))
+            return output
         multimem_reduce_scatter_v(
             out.view(local, hidden),
             rsv,

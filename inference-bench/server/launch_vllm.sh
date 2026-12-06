@@ -17,8 +17,10 @@
 #   sbatch -N 2 --segment 2 --export=ALL,EXP_NAME=vllm,MODEL=superv3 inference-bench/server/launch_vllm.sh
 #
 # Knobs (environment variables):
-#   MODEL           nanov3p5 | superv3 | ultrav3                       (default: nanov3p5)
-#   TP              tensor parallel size per DP rank; > 4 spans nodes   (default: 4; ultrav3: 8)
+#   MODEL           nanov3p5 | superv3 | ultrav3 | dsv41flash          (default: nanov3p5)
+#                   dsv41flash: DeepSeek-V4.1-Flash, its own FP8 checkpoint (MXFP8 linears, MXFP4
+#                   experts); the router's hybrid cache layout (PD=1) is Nemotron-only, so it is skipped
+#   TP              tensor parallel size per DP rank; > 4 spans nodes   (default: 4; ultrav3, dsv41flash: 8)
 #   PREFIX_CACHING  1 = vLLM prefix caching                            (default: 1)
 #   FP8_RECIPE      mxfp8 = quantize the BF16 checkpoint to MXFP8 at load (--quantization mxfp8),
 #                   as FP8_RECIPE=mxfp8 does for launch_minf.sh; unset = BF16  (default: unset)
@@ -78,6 +80,8 @@ export TMPDIR=${SCRATCH}/tmp_node${NODE_RANK}
 mkdir -p "${TMPDIR}"
 export TRITON_CACHE_DIR=${SCRATCH}/triton_cache TORCHINDUCTOR_CACHE_DIR=${SCRATCH}/inductor_cache
 export VLLM_CACHE_ROOT=${SCRATCH}/vllm_cache
+# FlashInfer's JIT builds and downloaded cubins (<base>/.cache/flashinfer; default base is $HOME).
+export FLASHINFER_WORKSPACE_BASE=${SCRATCH}/flashinfer
 # Unbuffered, so a node stopped by SIGTERM loses none of its log.
 export PYTHONUNBUFFERED=1
 # PROFILE=1: nsys around vllm serve (vLLM profiling guide). The worker processes must be spawned,
@@ -101,6 +105,10 @@ if [ "${PROFILE:-0}" == "1" ]; then
 fi
 # NVLINK_AGRS=1: the vLLM general plugin replaces allgather_reducescatter's all2all manager with
 # nvlink_allgather_reducescatter (the image's vLLM fixes the --all2all-backend choices at import).
+# NVLINK_HYBRID_THRESHOLD=<tokens> (implies NVLINK_AGRS=1): Megatron's nvl_hybrid dispatcher,
+# multicast up to that many EP-wide tokens per step, unicast above (Megatron's default: 1024).
+[ -n "${NVLINK_HYBRID_THRESHOLD:-}" ] && NVLINK_AGRS=1 && \
+    export VLLM_NVLINK_AGRS_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD}
 if [ "${NVLINK_AGRS:-0}" == "1" ]; then
     NVLINK_AGRS_PLUGIN=${NVLINK_AGRS_PLUGIN:-${PWD}/inference-bench/server/vllm_nvlink_agrs_plugin}
     [ -d "${NVLINK_AGRS_PLUGIN}" ] || { echo "NVLINK_AGRS=1: no plugin at ${NVLINK_AGRS_PLUGIN}"; exit 1; }
@@ -152,11 +160,26 @@ case "${MODEL:-nanov3p5}" in
     nanov3p5) HF_MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 ;;
     superv3) HF_MODEL=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 ;;
     ultrav3) HF_MODEL=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16 ;;
+    # The FP8 checkpoint vLLM's GB200 PD recipe serves (recipes.vllm.ai, DeepSeek-V4.1-Flash).
+    dsv41flash) HF_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017 ;;
     *) echo "Unknown MODEL ${MODEL}"; exit 1 ;;
 esac
 
 # Ultra v3 runs TP8 (a TP group spans two nodes); the others default to TP4, as in launch_minf.sh.
-if [ "${MODEL:-nanov3p5}" == "ultrav3" ]; then TP=${TP:-8}; else TP=${TP:-4}; fi
+case "${MODEL:-nanov3p5}" in ultrav3|dsv41flash) TP=${TP:-8} ;; *) TP=${TP:-4} ;; esac
+# Nemotron 3 is a hybrid Mamba model with Nemotron's reasoning / tool-call formats; DeepSeek V4.1
+# has its own tokenizer (chat encoding), reasoning and tool-call parsers in vLLM.
+if [ "${MODEL:-nanov3p5}" == "dsv41flash" ]; then
+    NEMOTRON_H=0
+    # Text only, as vLLM's verified GB200 runs (the vision encoder is never loaded).
+    MODEL_ARGS=(--tokenizer-mode deepseek_v41 --language-model-only)
+    export VLLM_DEEP_GEMM_WARMUP=skip
+    PARSER_ARGS=(--reasoning-parser deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41)
+else
+    NEMOTRON_H=1
+    MODEL_ARGS=()
+    PARSER_ARGS=(--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder)
+fi
 if (( (4 * NUM_NODES) % TP )); then
     echo "TP=${TP} must divide the job's $((4 * NUM_NODES)) GPUs"
     exit 1
@@ -164,7 +187,7 @@ fi
 DP=$((4 * NUM_NODES / TP))
 
 ARGS=(
-    --model "${HF_MODEL}" --dtype bfloat16 --trust-remote-code --port 5000
+    --model "${HF_MODEL}" --dtype bfloat16 --trust-remote-code --port 5000 "${MODEL_ARGS[@]}"
     --max-model-len 262144
     --tensor-parallel-size "${TP}" --data-parallel-size "${DP}" --enable-expert-parallel
     # The EP dispatch InferenceX's vLLM GB200 recipes use. With one DP rank (EP = TP) vLLM ignores
@@ -185,7 +208,7 @@ ARGS+=(--attention-config.use_trtllm_attention false)
 # tool_choice "auto", which vLLM rejects without a tool-call parser. Headless nodes run no API
 # server; under PD=1 every node runs its own instance with one.
 { [ "${NODE_RANK}" == "0" ] || [ "${PD:-0}" == "1" ]; } && \
-    ARGS+=(--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder)
+    ARGS+=("${PARSER_ARGS[@]}")
 [ "${FP8_RECIPE:-}" == "mxfp8" ] && ARGS+=(--quantization mxfp8)
 if [ "${PREFIX_CACHING:-1}" == "1" ]; then
     ARGS+=(--enable-prefix-caching)
@@ -264,6 +287,9 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         # the router then falls back with "preparation_rejected" and credits no cached prefix).
         --enable-scale-out
     )
+    # vLLM's DeepSeek-V4.1 PD recipe: decode instances capture full decode-only CUDA graphs.
+    [ "${NEMOTRON_H}" == "0" ] && [ "${ROLE}" == "decode" ] && \
+        PD_ARGS+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}')
     LOG="${SCRATCH}/server_${ROLE}_node${NODE_RANK}.log"
     trap 'exit 0' TERM
     trap '[ -n "${SERVER_PID:-}" ] && kill -TERM "${SERVER_PID}" 2>/dev/null
@@ -357,7 +383,8 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         case "$(basename "$f")" in prefill_*) policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;; *) policy=${ROUTER_DECODE_POLICY:-kv_aware} ;; esac
         [ "${policy}" == "kv_aware" ] && LAYOUT_URLS+=("http://$(cat "$f"):${PORT}")
     done
-    if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ -n "${GROUP_BLOCKS}" ] && [ "${#LAYOUT_URLS[@]}" -gt 0 ]; then
+    if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ "${NEMOTRON_H}" == "1" ] && [ -n "${GROUP_BLOCKS}" ] && \
+        [ "${#LAYOUT_URLS[@]}" -gt 0 ]; then
         python3 - "${LAYOUT}" "${HF_MODEL}" "${HASH_BLOCK}" "${GROUP_BLOCKS}" "${PYTHONHASHSEED:-vllm-none-hash}" \
             "${VDP}" "${LAYOUT_URLS[@]}" <<'PY'
 import json, sys
@@ -505,7 +532,7 @@ if [ "${NODE_RANK}" == "0" ]; then
 EXP_NAME=${EXP_NAME:-run}
 SLURM_JOB_ID=${SLURM_JOB_ID}
 TOKENIZER=${HF_MODEL}
-FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} SP_SHARED_TP=${SP_SHARED_TP:-0} PROFILE=${PROFILE:-0}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} NVLINK_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD:-} SP_SHARED_TP=${SP_SHARED_TP:-0} PROFILE=${PROFILE:-0}
 CMD=vllm serve ${ARGS[*]}
 EOF
 fi

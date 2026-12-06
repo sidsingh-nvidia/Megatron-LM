@@ -39,10 +39,11 @@ EXP_NAME=${EXP_NAME:-$(basename "${CONFIG}" .env)${SUFFIX}}
 set +a
 : "${NODES:?set NODES in ${CONFIG}}" "${BENCH:?set BENCH in ${CONFIG}}"
 
-# PD=1: one job holds both pools, the PREFILL_NODES prefill nodes first (see launch_minf.sh).
+# PD=1: one job holds both pools, the PREFILL_NODES prefill nodes first, then the NODES decode nodes
+# (launch_minf.sh and launch_vllm.sh alike). With PREFILL_GPUS the pools split one node's GPUs
+# instead, and the job is the config's NODES.
 JOB_NODES=${NODES}
-# vLLM (launch_vllm.sh), and mcore with PREFILL_GPUS (a split of one node), use the config's nodes.
-if [ "${PD:-0}" == "1" ] && [ "${FRAMEWORK:-minf}" == "minf" ] && [ -z "${PREFILL_GPUS:-}" ]; then
+if [ "${PD:-0}" == "1" ] && [ -z "${PREFILL_GPUS:-}" ]; then
     export PREFILL_NODES=${PREFILL_NODES:-1}
     JOB_NODES=$((NODES + PREFILL_NODES))
 fi

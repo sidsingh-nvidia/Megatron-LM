@@ -16,7 +16,10 @@ it checks:
     (expert e scales the row by (e + 1)), the reduce-scatter-v result equals the
     locally computed sum_k w_k * (id_k + 1) * h, in bf16 and fp32 combine;
   * the once-per-forward metadata path (two "layers" under one forward context);
-  * CUDA graph capture and replay of dispatch + expert stub + combine.
+  * CUDA graph capture and replay of dispatch + expert stub + combine;
+  * the hybrid dispatcher (VLLM_NVLINK_AGRS_HYBRID_THRESHOLD), always-multicast, always-unicast
+    and mixed: routing and every row routed to one of a rank's experts gathered as above, and the
+    combine as above, eager and under a CUDA graph.
 
 Prints one PASS/FAIL line per case on rank 0 and exits non-zero on failure.
 """
@@ -43,8 +46,10 @@ NUM_EXPERTS = 64
 class StubManager(minf.NvlinkAgRsAll2AllManager):
     """NvlinkAgRsAll2AllManager without vLLM's parallel state / config."""
 
-    def __init__(self, group, combine_dtype="auto"):
+    def __init__(self, group, combine_dtype="auto", hybrid_threshold=None):
         # Skip All2AllManagerBase.__init__ (needs vLLM's parallel groups).
+        self.hybrid_threshold = hybrid_threshold
+        self.num_experts = NUM_EXPERTS
         self.per_rank_max = PER_RANK_MAX
         self.combine_dtype_mode = combine_dtype
         self.metadata_every_layer = False
@@ -92,7 +97,9 @@ def expert_stub(gh, gw, gids, rank, ws, out):
     per = NUM_EXPERTS // ws
     local_mask = (gids >= rank * per) & (gids < (rank + 1) * per)
     coef = (gw * (gids.float() + 1.0) * local_mask).sum(dim=1, keepdim=True)
-    out.copy_((gh.float() * coef).to(out.dtype))
+    # Rows with no local expert may be stale under unicast (and could hold NaN): write zeros.
+    out.copy_(torch.where(local_mask.any(dim=1, keepdim=True), gh.float() * coef, 0.0)
+              .to(out.dtype))
     return out
 
 
@@ -201,6 +208,40 @@ def run_graph_case(mgr, hidden, topk, rank, ws, gen):
     return counts, errors
 
 
+def run_hybrid_case(mgr, hidden, topk, gen, rank, ws, threshold):
+    """Hybrid dispatch + stub experts + combine; rows without a local expert are not compared."""
+    mgr.hybrid_threshold = threshold
+    mgr.combine_dtype_mode = "auto"
+    counts = torch.randint(0, PER_RANK_MAX + 1, (ws,), generator=gen).tolist()
+    mgr.sizes = counts
+    local, total = counts[rank], sum(counts)
+    lgen = torch.Generator().manual_seed(4321 + 17 * rank + hidden + topk)
+    h, w, ids, _, _ = make_inputs(local, hidden, topk, lgen)
+    errors = []
+    gh, gw, gids = mgr.dispatch(h, w, ids)
+    ref_h, ref_w, ref_ids = (ref_all_gather(t, counts) for t in (h, w, ids))
+    if not (torch.equal(gw, ref_w) and torch.equal(gids, ref_ids)):
+        errors.append("routing mismatch")
+    per = NUM_EXPERTS // ws
+    mine = ((ref_ids >= rank * per) & (ref_ids < (rank + 1) * per)).any(dim=1)
+    if not torch.equal(gh[mine], ref_h[mine]):
+        errors.append(f"hidden mismatch on {int(mine.sum())} rows routed here")
+    part = mgr.allocate_combine_input((total, hidden), torch.bfloat16, h.device)
+    expert_stub(gh, gw, gids, rank, ws, part)
+    out = torch.empty(local, hidden, dtype=torch.bfloat16, device=h.device)
+    mgr.combine_into_output(part, out)
+    if local:
+        exp = expected_combine(h, w, ids, ws, torch.bfloat16)
+        err = (out.float() - exp).abs().max().item()
+        tol = 2e-2 * max(1.0, exp.abs().max().item())
+        if err > tol:
+            errors.append(f"combine err {err:.4g} > tol {tol:.4g}")
+    flag = int(mgr._states["test"].multicast_flag().item())
+    if flag != int(total <= threshold):
+        errors.append(f"multicast flag {flag} for {total} tokens, threshold {threshold}")
+    return counts, errors
+
+
 def main():
     dist.init_process_group("nccl")
     rank, ws = dist.get_rank(), dist.get_world_size()
@@ -266,6 +307,29 @@ def main():
         except Exception:
             counts, errors = None, [traceback.format_exc()]
         report(f"cudagraph hidden={hidden} topk={topk}", counts, errors)
+
+    # Hybrid: always unicast (threshold -1), always multicast (huge), and a threshold that the
+    # random totals fall on both sides of. The graph case replays across modes.
+    for hidden, topk in ((2688, 6), (4096, 22)):
+        for threshold in (-1, 10**9, PER_RANK_MAX * ws // 2):
+            for _ in range(2):
+                seed += 1
+                gen = torch.Generator().manual_seed(seed)
+                try:
+                    counts, errors = run_hybrid_case(mgr, hidden, topk, gen, rank, ws, threshold)
+                except Exception:
+                    counts, errors = None, [traceback.format_exc()]
+                report(f"hybrid threshold={threshold} hidden={hidden} topk={topk}", counts, errors)
+    for hidden, topk in ((2688, 6), (4096, 22)):
+        seed += 1
+        gen = torch.Generator().manual_seed(seed)
+        mgr.hybrid_threshold = PER_RANK_MAX * ws // 2
+        try:
+            counts, errors = run_graph_case(mgr, hidden, topk, rank, ws, gen)
+        except Exception:
+            counts, errors = None, [traceback.format_exc()]
+        report(f"hybrid cudagraph hidden={hidden} topk={topk}", counts, errors)
+    mgr.hybrid_threshold = None
 
     if rank == 0:
         print(f"SUMMARY: {n_pass} passed, {n_fail} failed", flush=True)

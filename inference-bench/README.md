@@ -102,20 +102,20 @@ reuse and load, and decode instances by load.
    bash tools/vllm-router/build.sh v0.1.18     # -> tools/vllm-router/v0.1.18/vllm-router
    ```
 
-2. Run a config with `FRAMEWORK=vllm` and the node split; `NODES` is the total (vLLM PD does not add
-   prefill nodes the way mcore PD does):
+2. Run a config with `FRAMEWORK=vllm`; as for mcore, `PREFILL_NODES` prefill nodes come first and
+   `NODES` is the decode nodes:
 
    ```bash
    # nano-3.5: 1 prefill node + 1 decode node, greedy sanity prompts
-   inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm NODES=2 PREFILL_NODES=1
+   inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm
    ```
 
-**Single node (smoke tests):** with `NODES=1`, a prefill instance runs on the first `PREFILL_GPUS`
-GPUs (default 2) and a decode instance on the rest, and `server/vllm_pd_proxy.py` (round-robin, no
+**Single node (smoke tests):** with `PREFILL_GPUS` set (and `NODES=1`), a prefill instance runs on
+the first `PREFILL_GPUS` GPUs and a decode instance on the rest, and `server/vllm_pd_proxy.py` (round-robin, no
 router needed) fronts them:
 
 ```bash
-inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm
+inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm PREFILL_GPUS=2
 ```
 
 `PROFILE=1` traces every instance under nsys (`trace_<role>_node<N>`, exported to SQLite at the end

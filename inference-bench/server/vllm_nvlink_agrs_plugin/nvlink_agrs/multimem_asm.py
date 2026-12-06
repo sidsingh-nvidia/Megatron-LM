@@ -3,8 +3,8 @@
 #
 # Vendored from NVIDIA Megatron-LM (Apache-2.0),
 #   https://github.com/NVIDIA/Megatron-LM, megatron/core/inference/communication/torch_symm_triton/multimem_asm.py
-#   at revision 2ea3be718c79934c8a571334d217e292fe4d29cf.
-# Modifications: import paths only (megatron.core.utils.null_decorator -> ._compat).
+#   at revision 6b96c506ec558f84c3fd19b8713ebf28afa26467 (plus the uncommitted nvl_hybrid changes of the mlsys-disagg branch).
+# Modifications: import paths only (megatron.core.* -> package-relative).
 # Original header follows.
 #
 # Copyright (c) Meta Platforms, Inc. and affiliates.
