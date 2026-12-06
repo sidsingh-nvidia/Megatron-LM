@@ -1641,7 +1641,9 @@ class TransformerConfig(ModelParallelConfig):
     the NVLS dispatcher when EP > 1), like FlashInfer MXFP8.
     """
 
-    inference_moe_token_dispatcher_type: Literal['nccl', 'nvls', 'nvl_a2a', 'deepep'] = 'nvls'
+    inference_moe_token_dispatcher_type: Literal[
+        'nccl', 'nvls', 'nvl_a2a', 'nvl_hybrid', 'deepep'
+    ] = 'nvls'
     """Token dispatcher to use for MoE expert parallelism during inference.
     - 'nccl': AllGather/ReduceScatter via NCCL. Fixed token counts per rank; requires
       decode-only CUDA graphs (forced automatically).
@@ -1652,12 +1654,20 @@ class TransformerConfig(ModelParallelConfig):
       outputs from those ranks. Needs the same hardware as 'nvls' (routing ids and probs
       are still multicast), but uses no in-switch reduction. Requires
       inference_moe_combine_precision='bf16' and expert_tensor_parallel_size == 1.
+    - 'nvl_hybrid': chooses each step, on device, between 'nvls' (multicast dispatch, in-switch
+      reduce combine) and 'nvl_a2a' (unicast dispatch, pull combine): 'nvls' while the EP-wide
+      token count is at most inference_moe_hybrid_threshold. Same requirements as 'nvl_a2a'.
     - 'deepep': DeepEP (>= 2.5) dispatch/combine over NVLink, in its non-expand layout:
       each rank receives a compact list of the tokens routed to it. Requires DeepEP and
       NCCL >= 2.32.3, an EP group inside one NVLink domain, inference_grouped_gemm_backend
       'vllm' or 'trtllm_bf16_routed' with BF16 experts, inference_moe_combine_precision='bf16', and an MoE hidden
       size (moe_latent_size or hidden_size) that is a multiple of 256.
     Only applies when transformer_impl='inference_optimized' and EP > 1."""
+
+    inference_moe_hybrid_threshold: int = 1024
+    """With inference_moe_token_dispatcher_type='nvl_hybrid': the largest EP-wide token count
+    (summed over the EP ranks) per step that still multicasts; larger steps unicast. Multicast
+    has the lower latency, unicast moves less data. -1 always unicasts."""
 
     inference_moe_combine_precision: Literal['fp32', 'bf16'] = 'fp32'
     """Precision of the expert outputs that the 'nvls', 'nvl_a2a' and 'deepep' dispatchers
@@ -2465,16 +2475,17 @@ class TransformerConfig(ModelParallelConfig):
                     "select inference_grouped_gemm_backend 'torch' or 'vllm'."
                 )
 
-            if self.inference_moe_token_dispatcher_type == "nvl_a2a":
+            if self.inference_moe_token_dispatcher_type in ("nvl_a2a", "nvl_hybrid"):
+                dispatcher = self.inference_moe_token_dispatcher_type
                 if self.inference_moe_combine_precision != "bf16":
                     raise ValueError(
-                        "inference_moe_token_dispatcher_type='nvl_a2a' requires "
+                        f"inference_moe_token_dispatcher_type='{dispatcher}' requires "
                         "inference_moe_combine_precision='bf16'."
                     )
                 # The a2a kernels route by expert_id // num_local_experts over the EP group only.
                 if self.expert_tensor_parallel_size != 1:
                     raise ValueError(
-                        "inference_moe_token_dispatcher_type='nvl_a2a' does not support "
+                        f"inference_moe_token_dispatcher_type='{dispatcher}' does not support "
                         "expert tensor parallelism; set expert_tensor_parallel_size=1."
                     )
 
@@ -2536,7 +2547,7 @@ class TransformerConfig(ModelParallelConfig):
                 if self.inference_moe_token_dispatcher_type == "nccl":
                     raise ValueError(
                         "inference_moe_combine_precision='bf16' applies only to the 'nvls', "
-                        "'nvl_a2a' and 'deepep' dispatchers, got "
+                        "'nvl_a2a', 'nvl_hybrid' and 'deepep' dispatchers, got "
                         "inference_moe_token_dispatcher_type='nccl'."
                     )
                 # These run mcore_fused_moe, which accumulates the combine buffer with fp32

@@ -199,7 +199,8 @@ def test_nvls_target_batch_invariance(nvls_runtime, monkeypatch, grouped_backend
         assert phase["router_gemms"] == phase["all_gathervs"] == 1
         assert phase["experts"] == 1
         assert phase["expert_kernel"] == expert_name
-        metadata = NVLSAllGatherVDispatcher._step_metadata.tolist()
+        # The last word is the hybrid dispatcher's multicast flag, unused here.
+        metadata = NVLSAllGatherVDispatcher._step_metadata[:3].tolist()
         assert metadata == [sum(counts), sum(counts[:rank]), max(counts)]
         phase["metadata"] = metadata
         expected_collective = (

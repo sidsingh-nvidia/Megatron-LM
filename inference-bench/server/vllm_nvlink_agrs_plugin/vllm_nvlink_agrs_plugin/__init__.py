@@ -59,6 +59,23 @@ def _load_nvlink_allgather_reducescatter():
     return mod
 
 
+def _select_modular_trtllm_bf16_experts(logger) -> None:
+    """Under allgather_reducescatter vLLM picks the monolithic TRT-LLM BF16 experts, which route
+    after dispatch (dispatch_router_logits). The hybrid dispatcher needs the topk ids at dispatch
+    to unicast, so swap the two: the modular experts (trtllm_bf16_routed_moe on global ids with
+    local_expert_offset) take allgather_reducescatter, the monolithic ones decline it."""
+    from vllm.model_executor.layers.fused_moe.experts import trtllm_bf16_moe as m
+
+    modular_ok = m.TrtLlmBf16ExpertsModular._supports_parallel_config
+    monolithic_ok = m.TrtLlmBf16ExpertsMonolithic._supports_parallel_config
+    m.TrtLlmBf16ExpertsModular._supports_parallel_config = staticmethod(
+        lambda cfg: modular_ok(cfg) or (cfg.use_ag_rs_all2all_kernels and not cfg.enable_eplb))
+    m.TrtLlmBf16ExpertsMonolithic._supports_parallel_config = staticmethod(
+        lambda cfg: monolithic_ok(cfg) and not cfg.use_ag_rs_all2all_kernels)
+    logger.info("nvlink_allgather_reducescatter plugin: hybrid dispatcher, allgather_reducescatter "
+                "runs the modular TRT-LLM BF16 experts (routing before dispatch).")
+
+
 def register() -> None:
     if os.environ.get("VLLM_NVLINK_AGRS", "0") != "1":
         return
@@ -72,6 +89,8 @@ def register() -> None:
     manager_cls = _load_nvlink_allgather_reducescatter().NvlinkAgRsAll2AllManager
     all2all.AgRsAll2AllManager = manager_cls
     all2all._nvlink_allgather_reducescatter_patched = True
+    if os.environ.get("VLLM_NVLINK_AGRS_HYBRID_THRESHOLD"):
+        _select_modular_trtllm_bf16_experts(logger)
     logger.info(
         "nvlink_allgather_reducescatter plugin: --all2all-backend allgather_reducescatter now runs the "
         "Megatron-Core inference NVLS AllGather-V / ReduceScatter-V (%s).",

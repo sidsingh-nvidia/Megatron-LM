@@ -44,6 +44,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     DeepEPDispatcher,
     NCCLAllGatherDispatcher,
     NVLAllToAllVDispatcher,
+    NVLHybridDispatcher,
     NVLSAllGatherVDispatcher,
 )
 from megatron.core.transformer.moe.training_matches_inference import (
@@ -508,7 +509,8 @@ class MoELayer(BaseMoELayer):
 
         Called from __init__ when config.transformer_impl == "inference_optimized".
         Stores the training dispatcher and creates the inference dispatcher selected
-        by config.inference_moe_token_dispatcher_type ('nccl', 'nvls', 'nvl_a2a' or 'deepep').
+        by config.inference_moe_token_dispatcher_type ('nccl', 'nvls', 'nvl_a2a', 'nvl_hybrid' or
+        'deepep').
         The active dispatcher is selected at the start of `forward` based on
         `InferenceMode.is_active()`.
         """
@@ -517,6 +519,7 @@ class MoELayer(BaseMoELayer):
             'nccl': NCCLAllGatherDispatcher,
             'nvls': NVLSAllGatherVDispatcher,
             'nvl_a2a': NVLAllToAllVDispatcher,
+            'nvl_hybrid': NVLHybridDispatcher,
             'deepep': DeepEPDispatcher,
         }[dispatcher_type]
 
@@ -532,7 +535,7 @@ class MoELayer(BaseMoELayer):
         # launches the shared-expert forward on SharedExpertMLP.stream concurrently with
         # dispatch+experts+combine and adds it back in combine_postprocess.
         if (
-            dispatcher_type in ('nvls', 'nvl_a2a', 'deepep')
+            dispatcher_type in ('nvls', 'nvl_a2a', 'nvl_hybrid', 'deepep')
             and self.use_shared_expert
             and self.config.moe_shared_expert_overlap
         ):

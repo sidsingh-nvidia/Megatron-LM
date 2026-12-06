@@ -1008,13 +1008,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # metrics. None when no EP-wide consensus ran for the step (unknown).
         self.step_ep_any_prefill: Optional[bool] = None
 
-        # are we using an inference_optimized NVLink ep dispatcher ('nvls' or 'nvl_a2a',
-        # which share the NVLS buffers and step metadata) for MoEs?
+        # are we using an inference_optimized NVLink ep dispatcher ('nvls', 'nvl_a2a' or
+        # 'nvl_hybrid', which share the NVLS buffers and step metadata) for MoEs?
         # The NVLS dispatcher gathers over the tp_ep group, so it is also active
         # for EP == 1 with expert tensor parallelism (ETP > 1).
         self._nvls_dispatcher = (
             get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
-            and model_config.inference_moe_token_dispatcher_type in ('nvls', 'nvl_a2a')
+            and model_config.inference_moe_token_dispatcher_type in ('nvls', 'nvl_a2a', 'nvl_hybrid')
         )
 
         # Native prefill/decode disaggregation: this rank's pool role, None when aggregated.
@@ -1118,11 +1118,19 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         )
         if self._disagg_role == "prefill":
-            # A PD prefill pool captures only prefill graphs (no decode request): it hands each
+            # A PD prefill pool captures prefill graphs (no decode request): it hands each
             # request off after its first token. They cover every prefill step (P = max_requests,
-            # D = 0 at every token count), including under strict hybrid matching.
+            # D = 0 at every token count), including under strict hybrid matching. It also keeps
+            # the smallest decode-only graph, for the EP dummy step (one decode request) of an
+            # idle rank: without a graph for it, the EP consensus runs every rank's step eager.
+            smallest_decode = min(
+                (d for d in self.cuda_graph_batch_dimensions_list if d.prefill_req_count == 0),
+                default=None,
+            )
             self.cuda_graph_batch_dimensions_list = [
-                dims for dims in self.cuda_graph_batch_dimensions_list if dims.decode_req_count == 0
+                dims
+                for dims in self.cuda_graph_batch_dimensions_list
+                if dims.decode_req_count == 0 or dims is smallest_decode
             ]
         if self._ep_moe_row_bound:
             # Decode graphs with both MoE row bounds, mixed / prefill graphs with the loose one. A PD

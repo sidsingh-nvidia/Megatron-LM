@@ -39,8 +39,8 @@
 #                      request on Ultra, this sets the concurrent-request cap   (default: 0.1)
 #   MAMBA_PREFIX_GB    Mamba prefix-cache buffer per GPU, with PREFIX_CACHING=1
 #                      (default: 50; ultrav3: 25)
-#   DISPATCHER         MoE EP dispatcher: nccl | nvls | nvl_a2a | deepep   (default: nvls)
-#   COMBINE_PRECISION  MoE combine precision: fp32 | bf16 (bf16 for nvl_a2a / deepep)   (default: fp32)
+#   DISPATCHER         MoE EP dispatcher: nccl | nvls | nvl_a2a | nvl_hybrid | deepep (default: nvls)
+#   COMBINE_PRECISION  MoE combine precision: fp32 | bf16 (bf16 for nvl_a2a, nvl_hybrid, deepep) (default: fp32)
 #   GEMM_BACKEND       routed-expert grouped GEMM: vllm | flashinfer | torch | trtllm_bf16_routed
 #                      (default: vllm)
 #   ASYNC              1 = async scheduling                         (default: 1)

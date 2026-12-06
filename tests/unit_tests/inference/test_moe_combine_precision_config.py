@@ -34,7 +34,7 @@ def test_combine_precision_defaults_to_fp32():
     assert _make_config().inference_moe_combine_precision == "fp32"
 
 
-@pytest.mark.parametrize("dispatcher", ["nvls", "nvl_a2a"])
+@pytest.mark.parametrize("dispatcher", ["nvls", "nvl_a2a", "nvl_hybrid"])
 @pytest.mark.parametrize("backend", ["vllm", "flashinfer"])
 def test_bf16_combine_accepted(dispatcher, backend):
     config = _make_config(
@@ -49,12 +49,13 @@ def test_bf16_combine_accepted(dispatcher, backend):
     "overrides, match",
     [
         ({"inference_moe_token_dispatcher_type": "nvl_a2a"}, "requires.*'bf16'"),
+        ({"inference_moe_token_dispatcher_type": "nvl_hybrid"}, "requires.*'bf16'"),
         (
             {
                 "inference_moe_token_dispatcher_type": "nccl",
                 "inference_moe_combine_precision": "bf16",
             },
-            "only to the 'nvls' and 'nvl_a2a'",
+            "only to the 'nvls', 'nvl_a2a', 'nvl_hybrid' and 'deepep'",
         ),
         (
             {"inference_grouped_gemm_backend": "torch", "inference_moe_combine_precision": "bf16"},

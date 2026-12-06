@@ -3,8 +3,8 @@
 #
 # Vendored from NVIDIA Megatron-LM (Apache-2.0),
 #   https://github.com/NVIDIA/Megatron-LM, megatron/core/inference/moe/metadata.py
-#   at revision 2ea3be718c79934c8a571334d217e292fe4d29cf.
-# Modifications: import paths only (megatron.core.utils.null_decorator -> ._compat).
+#   at revision 6b96c506ec558f84c3fd19b8713ebf28afa26467 (plus the uncommitted nvl_hybrid changes of the mlsys-disagg branch).
+# Modifications: import paths only (megatron.core.* -> package-relative).
 # Original header follows.
 #
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -23,8 +23,10 @@ with a single Triton kernel that:
     2. Barrier (all ranks have written).
     3. Reads all ranks' counts, computes sum / prefix-sum / max.
     4. Writes the 3-element step_metadata tensor in-place.
+    5. Optionally (hybrid dispatcher) writes the step's multicast flag as step_metadata[3].
 """
 
+from typing import Optional
 from unittest.mock import MagicMock
 
 import torch
@@ -47,7 +49,10 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import symm_mem_sync
+from .barrier import (
+    barrier_ptrs,
+    symm_mem_sync_end,
+)
 from .multimem_asm import st_32
 from .utils import sync_threads
 
@@ -57,10 +62,13 @@ def _fused_metadata_kernel(
     local_tokens,
     local_buf_ptr,
     multicast_ptr,
-    signal_pad_ptrs,
+    barrier_mc_ptr,
+    barrier_local_ptr,
     step_metadata_ptr,
+    multicast_threshold,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    WRITE_MULTICAST_FLAG: tl.constexpr,
 ):
     """Fused allgather + reduce kernel for MoE step metadata.
 
@@ -72,10 +80,14 @@ def _fused_metadata_kernel(
         local_tokens: scalar int32, this rank's token count.
         local_buf_ptr: pointer to the local symmetric memory buffer (for reads).
         multicast_ptr: multicast pointer to the symmetric memory buffer (for writes).
-        signal_pad_ptrs: signal pads for barrier synchronization.
-        step_metadata_ptr: pointer to the 3-element int32 output tensor.
+        barrier_mc_ptr, barrier_local_ptr: the buffer's barrier state (barrier_ptrs).
+        step_metadata_ptr: pointer to the 3-element int32 output tensor (4 with
+            WRITE_MULTICAST_FLAG).
+        multicast_threshold: with WRITE_MULTICAST_FLAG, the hybrid dispatcher's threshold on
+            valid_tokens: step_metadata[3] = valid_tokens <= multicast_threshold.
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
+        WRITE_MULTICAST_FLAG: also write the multicast flag (constexpr).
     """
 
     tid = tl.program_id(0)
@@ -90,14 +102,8 @@ def _fused_metadata_kernel(
 
     # 2. Barrier — wait for all ranks to have written.
     sync_threads()
-    symm_mem_sync(
-        signal_pad_ptrs,
-        None,
-        RANK,
-        WORLD_SIZE,
-        hasPreviousMemAccess=True,
-        hasSubsequentMemAccess=True,
-    )
+    symm_mem_sync_end(barrier_mc_ptr, barrier_local_ptr, 1, RANK, WORLD_SIZE)
+    sync_threads()  # the single block is the last block: every thread reads after its wait
 
     # 3. Load all ranks' values, reduce, and write metadata.
     offsets = tl.arange(0, WORLD_SIZE)
@@ -110,6 +116,9 @@ def _fused_metadata_kernel(
     tl.store(step_metadata_ptr, total)
     tl.store(step_metadata_ptr + 1, prefix)
     tl.store(step_metadata_ptr + 2, max_val)
+    if WRITE_MULTICAST_FLAG:
+        # Computed from the gathered counts, so identical on every rank.
+        tl.store(step_metadata_ptr + 3, (total <= multicast_threshold).to(tl.int32))
 
 
 def fused_metadata_update(
@@ -117,6 +126,7 @@ def fused_metadata_update(
     local_buf: torch.Tensor,
     symm_mem_hdl: _SymmetricMemory,
     step_metadata: torch.Tensor,
+    multicast_threshold: Optional[int] = None,
 ) -> None:
     """Fused NVLS allgather + reduce for MoE step metadata.
 
@@ -128,16 +138,24 @@ def fused_metadata_update(
             Provides the multicast pointer for writes and signal pads for barrier.
         step_metadata: [3] int32 CUDA tensor to write
             [valid_tokens, rank_token_offset, ep_max_tokens] into.
+        multicast_threshold: hybrid dispatcher only: also write step_metadata[3] =
+            int(valid_tokens <= multicast_threshold), the step's multicast flag (step_metadata
+            then needs 4 elements). A negative threshold never multicasts.
     """
     assert HAVE_TRITON, "Triton is required for fused_metadata_update."
+    write_flag = multicast_threshold is not None
+    if write_flag:
+        assert step_metadata.numel() >= 4, "step_metadata needs 4 elements for the multicast flag"
 
     _fused_metadata_kernel[(1, 1, 1)](
         local_tokens,
         local_buf,
         symm_mem_hdl.multicast_ptr,
-        symm_mem_hdl.signal_pad_ptrs_dev,
+        *barrier_ptrs(symm_mem_hdl),
         step_metadata,
+        multicast_threshold if write_flag else 0,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
+        WRITE_MULTICAST_FLAG=write_flag,
         num_warps=min(max(1, (symm_mem_hdl.world_size + 31) // 32), 8),
     )

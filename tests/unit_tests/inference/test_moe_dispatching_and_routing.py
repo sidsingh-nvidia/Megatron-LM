@@ -1363,6 +1363,114 @@ class TestNVLAllToAllVDispatcher:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# NVLHybridDispatcher
+# ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.internal
+class TestNVLHybridDispatcher:
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=Utils.world_size)
+        _set_random_seed(seed_=123, data_parallel_random_init=False)
+
+    @classmethod
+    def teardown_class(cls):
+        from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            NVLSAllGatherVDispatcher,
+        )
+
+        NVLSAllGatherVDispatcher._delete_buffers()
+        SymmetricMemoryManager.destroy()
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(
+        "threshold, reference", [(-1, "nvl_a2a"), (2**31 - 1, "nvls")]
+    )
+    def test_moe_layer_matches_reference(self, threshold, reference):
+        """Forced to one mode, a hybrid MoE layer equals the dispatcher that mode copies.
+
+        Below every token count (-1) it unicasts and pulls like 'nvl_a2a'; above every count it
+        multicasts and reduces in the switch like 'nvls' with a bf16 combine. The kernels move
+        and sum the same bf16 rows in the same way, so the outputs match exactly, eagerly and
+        replayed from a CUDA graph.
+        """
+        from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
+        from megatron.core.parallel_state import get_expert_model_parallel_group
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            NVLHybridDispatcher,
+            NVLSAllGatherVDispatcher,
+        )
+
+        if Utils.world_size < 2 or Utils.world_size & (Utils.world_size - 1):
+            pytest.skip("The hybrid dispatcher test requires a power-of-two EP size > 1.")
+        torch.manual_seed(2031)
+        torch.cuda.manual_seed(2031)
+
+        common = dict(
+            expert_model_parallel_size=Utils.world_size,
+            inference_grouped_gemm_backend="vllm",
+            inference_moe_combine_precision="bf16",
+        )
+        hybrid_config = _make_base_config(
+            inference_moe_token_dispatcher_type="nvl_hybrid",
+            inference_moe_hybrid_threshold=threshold,
+            **common,
+        )
+        reference_config = _make_base_config(
+            inference_moe_token_dispatcher_type=reference, **common
+        )
+        NVLSAllGatherVDispatcher._delete_buffers()
+        NVLSAllGatherVDispatcher.allocate_buffers(
+            per_rank_worst_case_token_count=_NVLS_ENGINE_MAX_TOKENS,
+            topk=hybrid_config.moe_router_topk,
+            hidden_size=hybrid_config.hidden_size,
+            tp_ep_group=get_expert_model_parallel_group(),
+            combine_dtype=torch.bfloat16,
+        )
+
+        hybrid_layer = get_inference_optimized_moe_spec()(config=hybrid_config).cuda().eval()
+        reference_layer = get_inference_optimized_moe_spec()(config=reference_config).cuda().eval()
+        reference_layer.load_state_dict(hybrid_layer.state_dict())
+        assert isinstance(hybrid_layer._inference_token_dispatcher, NVLHybridDispatcher)
+
+        local_tokens = 5 + 3 * torch.distributed.get_rank()
+
+        def new_input():
+            return torch.randn(
+                local_tokens, 1, hybrid_config.hidden_size, device="cuda", dtype=torch.bfloat16
+            )
+
+        hidden_states = new_input()
+        with torch.no_grad(), InferenceMode.active():
+            reference_output, _ = reference_layer(hidden_states.clone())
+            hybrid_output, _ = hybrid_layer(hidden_states.clone())
+        assert int(NVLSAllGatherVDispatcher._multicast_flag()) == int(threshold >= 0)
+        torch.testing.assert_close(hybrid_output, reference_output, atol=0, rtol=0)
+
+        static_input = hidden_states.clone()
+        with torch.no_grad(), InferenceMode.active():
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    hybrid_layer(static_input)
+            torch.cuda.current_stream().wait_stream(s)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graph_output, _ = hybrid_layer(static_input)
+
+            for x in (hidden_states, new_input()):
+                static_input.copy_(x)
+                graph.replay()
+                reference_output, _ = reference_layer(x.clone())
+                torch.testing.assert_close(graph_output, reference_output, atol=0, rtol=0)
+
+
+# ──────────────────────────────────────────────────────────────────────
 # DeepEPDispatcher
 # ──────────────────────────────────────────────────────────────────────
 
