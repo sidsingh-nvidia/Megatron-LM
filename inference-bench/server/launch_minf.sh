@@ -48,8 +48,8 @@
 #   SAMPLING           sampling backend: flashinfer | torch         (default: flashinfer)
 #   MAX_REQUESTS       --inference-dynamic-batching-max-requests    (default: unset)
 #   MAX_TOKENS         max tokens per engine step (chunked-prefill budget)  (default: 8192)
-#   CUDA_GRAPH_MAX_TOKENS  largest token count captured in CUDA graphs, so prefill / mixed steps up
-#                      to it are graphed too (default: 2048; the server's own default is 512)
+#   CUDA_GRAPH_MAX_TOKENS  no effect: every run passes --inference-cuda-graph-all-prefills, which
+#                      captures prefill / mixed steps up to the full MAX_TOKENS
 #   LOG_INTERVAL       engine step-log interval; 1 = log every step  (default: 1000)
 #   FP8_RECIPE         mxfp8 = MXFP8 weights, quantized from the BF16 checkpoint at load
 #                      (--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather, which
@@ -373,7 +373,10 @@ ARGS+=(--inference-dynamic-batching-buffer-size-gb "${BUFFER_GB:-${DEFAULT_BUFFE
 # The server returns log-probs by default, which materializes logits for every prompt token
 # (gathered across TP); skip prompt log-probs so only each request's last-token logits are kept.
 [ "${PROMPT_LOGPROBS:-0}" == "1" ] || ARGS+=(--skip-prompt-log-probs)
-ARGS+=(--inference-cuda-graph-max-tokens "${CUDA_GRAPH_MAX_TOKENS:-2048}")
+# Every prefill and mixed step runs from a CUDA graph, up to the full max_tokens step:
+# --inference-cuda-graph-all-prefills (CUDA_GRAPH_MAX_TOKENS is then ignored). Eager prefill steps
+# are CPU-launch-bound and the late ranks stall EP collectives; graphed ones are not.
+ARGS+=(--inference-cuda-graph-all-prefills)
 # FP8_RECIPE=mxfp8: MXFP8 expert weights (quantized from the BF16 checkpoint at load).
 # --stream-ckpt-dequant: load straight into the MXFP8 params; without it the load first dequantizes
 # every param to BF16 (both copies at once: OOM for Ultra at EP8).
@@ -402,7 +405,7 @@ IMAGE=${INFERENCE_BENCH_SERVE_IMAGE:-}
 TOKENIZER=${TOKENIZER}
 MODEL=${MODEL:-nanov3p5} NODES=${POOL_NODES} TP=${TP} EP=${EP} ETP=${ETP} BUFFER_GB=${BUFFER_GB:-${DEFAULT_BUFFER_GB:-50}} MAMBA_PREFIX_GB=${MAMBA_PREFIX_GB:-${DEFAULT_MAMBA_PREFIX_GB:-50}} MAMBA_RATIO=${MAMBA_RATIO:-0.1}
 DISPATCHER=${DISPATCHER:-nvls} COMBINE_PRECISION=${COMBINE_PRECISION:-fp32} GEMM_BACKEND=${GEMM_BACKEND:-vllm}
-ASYNC=${ASYNC:-1} PREFIX_CACHING=${PREFIX_CACHING:-1} SAMPLING=${SAMPLING:-flashinfer} EVAL_MODE=${EVAL_MODE:-1} PROMPT_LOGPROBS=${PROMPT_LOGPROBS:-0} PROFILE=${PROFILE:-0} LOG_INTERVAL=${LOG_INTERVAL:-1000} MAX_TOKENS=${MAX_TOKENS:-8192} CUDA_GRAPH_MAX_TOKENS=${CUDA_GRAPH_MAX_TOKENS:-2048} FP8_RECIPE=${FP8_RECIPE:-} SHARED_EXPERT_OVERLAP=${SHARED_EXPERT_OVERLAP:-1}
+ASYNC=${ASYNC:-1} PREFIX_CACHING=${PREFIX_CACHING:-1} SAMPLING=${SAMPLING:-flashinfer} EVAL_MODE=${EVAL_MODE:-1} PROMPT_LOGPROBS=${PROMPT_LOGPROBS:-0} PROFILE=${PROFILE:-0} LOG_INTERVAL=${LOG_INTERVAL:-1000} MAX_TOKENS=${MAX_TOKENS:-8192} CUDA_GRAPH_ALL_PREFILLS=1 FP8_RECIPE=${FP8_RECIPE:-} SHARED_EXPERT_OVERLAP=${SHARED_EXPERT_OVERLAP:-1}
 PD=${PD:-0} PREFILL_NODES=${PREFILL_NODES:-} PREFILL_GPUS=${PREFILL_GPUS:-0} PREFILL_BUFFER_GB=${PREFILL_BUFFER_GB:-} PREFILL_GEMM_BACKEND=${PREFILL_GEMM_BACKEND:-trtllm_bf16_routed} PREFILL_MAX_REQUESTS=${PREFILL_MAX_REQUESTS:-} SHARDS=${SHARDS:-} GPUS=${POOL_GPUS}
 BENCH=${BENCH:-} BENCH_DATASET=${BENCH_DATASET:-gsm8k} BENCH_MIN_ISL=${BENCH_MIN_ISL:-0} BENCH_ISL=${BENCH_ISL:-0} BENCH_EXACT_ISLS=${BENCH_EXACT_ISLS:-}
 BENCH_OSL=${BENCH_OSL:-1024} BENCH_ITERS=${BENCH_ITERS:-3} BENCH_WARMUP=${BENCH_WARMUP:-1}
