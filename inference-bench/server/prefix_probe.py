@@ -65,7 +65,7 @@ def text(rng, words):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", required=True)
-    ap.add_argument("--exp-dir", required=True, help="has pd_nodes/<rank>_prefill files")
+    ap.add_argument("--exp-dir", required=True, help="has pd_hosts/prefill_<instance>_0 files (instance heads)")
     ap.add_argument("--port", type=int, default=8000, help="instance port")
     ap.add_argument("--conversations", type=int, default=5,
                     help="odd, so a round-robin router over 2 instances cannot keep affinity by accident")
@@ -77,7 +77,7 @@ def main():
 
     prefills = sorted(
         f"{open(f).read().strip()}:{args.port}"
-        for f in glob.glob(os.path.join(args.exp_dir, "pd_nodes", "*_prefill"))
+        for f in glob.glob(os.path.join(args.exp_dir, "pd_hosts", "prefill_*_0"))
     )
     model = json.loads(get(f"{args.server}/v1/models"))["data"][0]["id"]
     print(f"prefill instances: {prefills}; model {model}", flush=True)

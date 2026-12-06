@@ -41,8 +41,8 @@ set +a
 
 # PD=1: one job holds both pools, the PREFILL_NODES prefill nodes first (see launch_minf.sh).
 JOB_NODES=${NODES}
-# vLLM (launch_vllm.sh) splits one node's GPUs between its prefill and decode instances instead.
-if [ "${PD:-0}" == "1" ] && [ "${FRAMEWORK:-minf}" == "minf" ]; then
+# vLLM (launch_vllm.sh), and mcore with PREFILL_GPUS (a split of one node), use the config's nodes.
+if [ "${PD:-0}" == "1" ] && [ "${FRAMEWORK:-minf}" == "minf" ] && [ -z "${PREFILL_GPUS:-}" ]; then
     export PREFILL_NODES=${PREFILL_NODES:-1}
     JOB_NODES=$((NODES + PREFILL_NODES))
 fi

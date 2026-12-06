@@ -122,6 +122,11 @@ def complete(server, prompt, osl, timeout):
     return end - start, usage["prompt_tokens"], usage["completion_tokens"], start, end
 
 
+def profile_post(args, path):
+    """POST a profiler control path to --profile-servers, or to --server."""
+    return [post(server, path) for server in (args.profile_servers or [args.server])]
+
+
 def post(server, path):
     """POST with an empty body; the JSON reply, or the status and text when it isn't JSON (vLLM's
     /start_profile and /stop_profile reply with an empty body)."""
@@ -181,6 +186,11 @@ def main():
         "capture, with --pause seconds of idle between batch sizes to tell them apart",
     )
     parser.add_argument("--pause", type=float, default=0.0, help="seconds idle between batch sizes")
+    parser.add_argument(
+        "--profile-servers", nargs="*", default=None,
+        help="send /start_profile and /stop_profile to these servers instead of --server (P/D "
+        "behind a router: every vLLM instance's API server)",
+    )
     args = parser.parse_args()
 
     isls = args.exact_isls or [None]
@@ -224,7 +234,7 @@ def main():
                 for _ in range(args.warmup):
                     run_batch(args.server, next_prompts(isl, bs), args.osl, args.timeout)
         time.sleep(args.pause)
-        print(f"start_profile: {post(args.server, '/start_profile')}", flush=True)
+        print(f"start_profile: {profile_post(args, '/start_profile')}", flush=True)
         time.sleep(2)  # the start signal reaches the engines asynchronously
     first = True
     for isl in isls:
@@ -237,14 +247,14 @@ def main():
             # --profile-all already ran the warmups up front.
             for i in range(args.warmup if args.profile_all else 0, args.warmup + args.iters):
                 if args.profile and i == args.warmup:
-                    print(f"start_profile: {post(args.server, '/start_profile')}", flush=True)
+                    print(f"start_profile: {profile_post(args, '/start_profile')}", flush=True)
                     time.sleep(2)  # the start signal reaches the engines asynchronously
                 stats = run_batch(args.server, next_prompts(isl, bs), args.osl, args.timeout)
                 if i >= args.warmup:
                     timed.append(stats)
             if args.profile:
                 time.sleep(1)
-                print(f"stop_profile: {post(args.server, '/stop_profile')}", flush=True)
+                print(f"stop_profile: {profile_post(args, '/stop_profile')}", flush=True)
             row = {
                 "batch_size": bs,
                 "osl": args.osl,
@@ -275,7 +285,7 @@ def main():
             break
     if args.profile_all:
         time.sleep(1)
-        print(f"stop_profile: {post(args.server, '/stop_profile')}", flush=True)
+        print(f"stop_profile: {profile_post(args, '/stop_profile')}", flush=True)
     with open(args.out, "w") as f:
         json.dump(summary, f, indent=2)
 

@@ -180,9 +180,12 @@ ARGS+=(--attention-config.use_trtllm_attention false)
 # NVLINK_AGRS=1 runs over allgather_reducescatter, whose manager the plugin replaces.
 [ "${NVLINK_AGRS:-0}" == "1" ] && ARGS+=(--all2all-backend allgather_reducescatter)
 [ "${PROFILE:-0}" == "1" ] && ARGS+=(--profiler-config.profiler cuda)
-# The API server (node 0) splits reasoning from the answer; headless nodes run no API server.
-# Under PD=1 every node runs its own instance with an API server.
-{ [ "${NODE_RANK}" == "0" ] || [ "${PD:-0}" == "1" ]; } && ARGS+=(--reasoning-parser nemotron_v3)
+# The API server (node 0) splits reasoning from the answer and parses tool calls (Nemotron 3 emits
+# Qwen3-Coder-style XML tool calls; launch_minf.sh's qwen3-coder-tool parser). Agent clients send
+# tool_choice "auto", which vLLM rejects without a tool-call parser. Headless nodes run no API
+# server; under PD=1 every node runs its own instance with one.
+{ [ "${NODE_RANK}" == "0" ] || [ "${PD:-0}" == "1" ]; } && \
+    ARGS+=(--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder)
 [ "${FP8_RECIPE:-}" == "mxfp8" ] && ARGS+=(--quantization mxfp8)
 if [ "${PREFIX_CACHING:-1}" == "1" ]; then
     ARGS+=(--enable-prefix-caching)
@@ -208,15 +211,20 @@ fi
 # shellcheck disable=SC2206  # EXTRA_ARGS is a flag list
 ARGS+=(${EXTRA_ARGS:-})
 
-# ── PD=1 over several nodes: one vLLM instance per node, behind vLLM's router ────
-# The first PREFILL_NODES nodes each run a prefill instance (NixlConnector kv_producer), the rest a
-# decode instance (kv_consumer), each with TP = the node's 4 GPUs. Node 0 also runs vLLM's official
-# router (vllm-project/router, `vllm-router --vllm-pd-disaggregation`) on port 5000: it sends each
-# request to a prefill instance, then to a decode instance with the prefill's kv_transfer_params,
-# and the decode instance pulls the KV / Mamba state over NIXL. Every instance publishes KV-cache
-# events (ZMQ) so the router's kv_aware policy can score prefix reuse and load.
-# Logs: server_prefill_node<N>.log / server_decode_node<N>.log, router.log.
+# ── PD=1 over several nodes: vLLM instances behind vLLM's router ──────────────────
+# The first PREFILL_NODES nodes run prefill instances (NixlConnector kv_producer), the rest decode
+# instances (kv_consumer). Each instance is VLLM_PD_TP x VLLM_PD_DP GPUs with expert parallelism over
+# all of them (EP = TP x DP); one spanning several nodes runs as one vLLM world over them (--nnodes,
+# the others --headless), as aggregated multi-node runs do. Node 0 also runs vLLM's official router
+# (vllm-project/router, `vllm-router --vllm-pd-disaggregation`) on port 5000: it sends each request
+# to a prefill instance (and DP rank), then to a decode instance with the prefill's
+# kv_transfer_params, and the decode instance pulls the KV / Mamba state over NIXL. Every engine (DP
+# rank) publishes KV-cache events (ZMQ) so the router's kv_aware policy can score prefix reuse and
+# load. Logs: server_prefill_node<N>.log / server_decode_node<N>.log, router.log.
 #   PREFILL_NODES          prefill nodes (the rest decode)                     (default: 1)
+#   VLLM_PD_TP / VLLM_PD_DP  TP and DP of each instance; TP x DP must be a multiple of 4 GPUs and
+#                          divide each pool (default: 4 / 1, one TP4 instance per node; Ultra
+#                          layout A: 8 / 4, one instance per 8-node pool)
 #   ROUTER_PREFILL_POLICY  router policy of the prefill stage                  (default: kv_aware)
 #   ROUTER_DECODE_POLICY   router policy of the decode stage                   (default: kv_aware)
 #   VLLM_ROUTER_BIN        vllm-router binary, built from a release tag by tools/vllm-router/build.sh
@@ -225,17 +233,27 @@ ARGS+=(${EXTRA_ARGS:-})
 if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     P_NODES=${PREFILL_NODES:-1}
     (( P_NODES >= 1 && P_NODES < NUM_NODES )) || { echo "PREFILL_NODES must be 1-$((NUM_NODES - 1))"; exit 1; }
-    ROLE=decode; KV_ROLE=kv_consumer
-    (( NODE_RANK < P_NODES )) && { ROLE=prefill; KV_ROLE=kv_producer; }
+    VTP=${VLLM_PD_TP:-4}; VDP=${VLLM_PD_DP:-1}
+    INST_NODES=$(( VTP * VDP / 4 ))
+    (( VTP * VDP % 4 == 0 && P_NODES % INST_NODES == 0 && (NUM_NODES - P_NODES) % INST_NODES == 0 )) || {
+        echo "VLLM_PD_TP x VLLM_PD_DP = $((VTP * VDP)) GPUs must be a multiple of 4 and divide both pools"; exit 1; }
+    if (( NODE_RANK < P_NODES )); then
+        ROLE=prefill; KV_ROLE=kv_producer; POOL_RANK=${NODE_RANK}
+    else
+        ROLE=decode; KV_ROLE=kv_consumer; POOL_RANK=$(( NODE_RANK - P_NODES ))
+    fi
+    INST=${ROLE}_$(( POOL_RANK / INST_NODES )); IRANK=$(( POOL_RANK % INST_NODES ))
     unset UCX_TLS
     export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
     export VLLM_SSM_CONV_STATE_LAYOUT=DS
     # Full 32-byte block hashes in the KV events, as the router's kv_aware policy computes them.
     export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
     PORT=8000
-    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}'
+    # vLLM offsets both event ports by the engine's DP rank: live 5557 + r, replay 5700 + r (clear of
+    # each other and of NIXL's side channel at 5600 + r).
+    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5700","topic":"kv-events"}'
     PD_ARGS=(
-        --data-parallel-size 1 --tensor-parallel-size 4 --port "${PORT}"
+        --tensor-parallel-size "${VTP}" --data-parallel-size "${VDP}" --port "${PORT}"
         --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"${KV_ROLE}\"}"
         --no-disable-hybrid-kv-cache-manager
         --block-size "${PD_BLOCK_SIZE:-128}"
@@ -252,19 +270,51 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
           [ -n "${ROUTER_PID:-}" ] && kill -TERM "${ROUTER_PID}" 2>/dev/null
           cp "${LOG}" "${EXP_DIR}/$(basename "${LOG}")" 2>/dev/null
           cp "${SCRATCH}/router.log" "${EXP_DIR}/router.log" 2>/dev/null' EXIT
-    mkdir -p "${EXP_DIR}/pd_nodes"
-    hostname > "${EXP_DIR}/pd_nodes/${NODE_RANK}_${ROLE}"
-    vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" > "${LOG}" 2>&1 &
+    # pd_hosts/<role>_<instance>_<node in instance>: every node's hostname. The instance's first node
+    # hosts its API server; DP rank r's engine runs on node r x TP / 4 of the instance.
+    mkdir -p "${EXP_DIR}/pd_hosts"
+    hostname > "${EXP_DIR}/pd_hosts/${INST}_${IRANK}"
+    if (( INST_NODES > 1 )); then
+        until [ -s "${EXP_DIR}/pd_hosts/${INST}_0" ]; do sleep 2; done
+        PD_ARGS+=(--nnodes "${INST_NODES}" --node-rank "${IRANK}" --master-port 29501
+                  --master-addr "$(getent hosts "$(cat "${EXP_DIR}/pd_hosts/${INST}_0")" | awk '{print $1}' | head -1)")
+        (( IRANK > 0 )) && PD_ARGS+=(--headless)
+    fi
+    # PROFILE=1: nsys around each instance node, capture range driven by the client's
+    # /start_profile and /stop_profile on every instance's API server (client.sh does that for P/D).
+    PD_PRE=()
+    if [ "${PROFILE:-0}" == "1" ]; then
+        PD_PRE=(nsys profile -t cuda,nvtx --trace-fork-before-exec=true --cuda-graph-trace=node
+                --capture-range=cudaProfilerApi --capture-range-end=repeat --sample=none --cpuctxsw=none
+                -o "${EXP_DIR}/trace_${ROLE}_node${NODE_RANK}" --force-overwrite true)
+    fi
+    "${PD_PRE[@]}" vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" > "${LOG}" 2>&1 &
     SERVER_PID=$!
+    # Under PROFILE the client touches <exp dir>/done instead of cancelling the job: stop nsys with
+    # SIGINT so it writes its report, then export it to SQLite with the same nsys.
+    pd_profile_stop() {
+        while kill -0 "${SERVER_PID}" 2>/dev/null && [ ! -f "${EXP_DIR}/done" ]; do sleep 10; done
+        sleep 60
+        kill -INT "${SERVER_PID}" 2>/dev/null
+        wait "${SERVER_PID}"
+        for rep in "${EXP_DIR}"/trace_${ROLE}_node${NODE_RANK}*.nsys-rep; do
+            [ -f "${rep}" ] && nsys export --type sqlite --force-overwrite true -o "${rep%.nsys-rep}.sqlite" "${rep}" \
+                > /dev/null 2>&1
+        done
+        exit 0
+    }
     if [ "${NODE_RANK}" != "0" ]; then
+        [ "${PROFILE:-0}" == "1" ] && pd_profile_stop
         wait "${SERVER_PID}"
         touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
         exit 1
     fi
 
     # Node 0: wait for every instance, read its cache layout, then start the router.
-    until [ "$(ls "${EXP_DIR}/pd_nodes" | wc -l)" -ge "${NUM_NODES}" ]; do sleep 2; done
-    for f in "${EXP_DIR}"/pd_nodes/*; do
+    N_INST=$(( NUM_NODES / INST_NODES ))
+    until [ "$(ls "${EXP_DIR}"/pd_hosts/*_0 2>/dev/null | wc -l)" -ge "${N_INST}" ]; do sleep 2; done
+    HEADS=$(ls "${EXP_DIR}"/pd_hosts/*_0)
+    for f in ${HEADS}; do
         until curl -sf "http://$(cat "$f"):${PORT}/health" > /dev/null; do
             kill -0 "${SERVER_PID}" 2>/dev/null && [ ! -f "${EXP_DIR}/server_failed" ] || {
                 echo "An instance exited during startup; see ${EXP_DIR}"
@@ -273,14 +323,15 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         done
         # vLLM's cache config as the router sees it (vllm:cache_config_info): block sizes, hash
         # block size, Mamba cache mode. Saved per instance for the record.
+        name=$(basename "$f"); name=${name%_0}
         curl -sf "http://$(cat "$f"):${PORT}/metrics" | grep '^vllm:cache_config_info' \
-            > "${EXP_DIR}/cache_config_$(basename "$f").txt"
+            > "${EXP_DIR}/cache_config_${name}.txt"
     done
     # The KV events hash prompt blocks of vLLM's prefix-hash block size, which for a hybrid model
     # is not --block-size: vLLM raises the attention block size until a page holds a Mamba state
     # (1152 tokens on nano-3.5). Take it from a prefill instance's cache config.
     label() { sed -n "s/.*[{,]$1=\"\\([0-9]*\\)\".*/\\1/p" "$2" | head -1; }
-    CFG=$(ls "${EXP_DIR}"/cache_config_*_prefill.txt | head -1)
+    CFG=$(ls "${EXP_DIR}"/cache_config_prefill_*.txt | head -1)
     HASH_BLOCK=$(label hash_block_size "${CFG}")
     [ -n "${HASH_BLOCK}" ] || HASH_BLOCK=$(label block_size "${CFG}")
     ROUTER_ARGS=(--vllm-pd-disaggregation --host 0.0.0.0 --port 5000 --kv-connector nixl
@@ -292,51 +343,63 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
                  # bucket refilled at that rate per second) never binds at our loads; past it,
                  # requests would wait in a 100-slot queue for up to 60 s, then fail.
                  --log-level "${ROUTER_LOG_LEVEL:-info}")
-    # The router credits a cached prefix only on instances whose cache identity it has verified,
+    # DP-aware routing: each instance URL serves VDP engines, addressed as URL@rank.
+    (( VDP > 1 )) && ROUTER_ARGS+=(--intra-node-data-parallel-size "${VDP}")
+    # The router credits a cached prefix only on engines whose cache identity it has verified,
     # which takes a layout: the prefix-hash block size and seed, and the KV cache groups in vLLM's
     # order. Nemotron's groups (vLLM's "kv cache group sizes (...)" log line) are the Mamba layers
     # split into groups of the attention-layer count, then one full-attention group: Mamba comes
-    # first in the layer order. ROUTER_KV_LAYOUT replaces the generated layout with a file.
+    # first in the layer order. One rank entry per DP rank. ROUTER_KV_LAYOUT replaces it with a file.
     GROUP_BLOCKS=$(sed -n 's/.*kv cache group sizes (\([0-9, ]*\)).*/\1/p' "${LOG}" | head -1 | tr -d ' ')
     LAYOUT=${ROUTER_KV_LAYOUT:-${EXP_DIR}/router_kv_layout.json}
     LAYOUT_URLS=()
-    for f in "${EXP_DIR}"/pd_nodes/*; do
-        case "$f" in *_prefill) policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;; *) policy=${ROUTER_DECODE_POLICY:-kv_aware} ;; esac
+    for f in ${HEADS}; do
+        case "$(basename "$f")" in prefill_*) policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;; *) policy=${ROUTER_DECODE_POLICY:-kv_aware} ;; esac
         [ "${policy}" == "kv_aware" ] && LAYOUT_URLS+=("http://$(cat "$f"):${PORT}")
     done
     if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ -n "${GROUP_BLOCKS}" ] && [ "${#LAYOUT_URLS[@]}" -gt 0 ]; then
         python3 - "${LAYOUT}" "${HF_MODEL}" "${HASH_BLOCK}" "${GROUP_BLOCKS}" "${PYTHONHASHSEED:-vllm-none-hash}" \
-            "${LAYOUT_URLS[@]}" <<'PY'
+            "${VDP}" "${LAYOUT_URLS[@]}" <<'PY'
 import json, sys
-out, model, hash_block, blocks, seed, *urls = sys.argv[1:]
+out, model, hash_block, blocks, seed, dp, *urls = sys.argv[1:]
 blocks = [int(b) for b in blocks.split(",") if b]
 groups = [{"kind": "mamba", "block_size": b, "mamba_cache_mode": "align"} for b in blocks[:-1]]
 groups.append({"kind": "full_attention", "block_size": blocks[-1]})
-rank = {"rank": 0, "model": model, "hash_block_size": int(hash_block), "hash_seed": seed,
-        "partial_hash_hits": False, "speculative_tokens": 0, "groups": groups}
-json.dump({url: {"ranks": [rank]} for url in urls}, open(out, "w"), indent=1)
+ranks = [{"rank": r, "model": model, "hash_block_size": int(hash_block), "hash_seed": seed,
+          "partial_hash_hits": False, "speculative_tokens": 0, "groups": groups}
+         for r in range(int(dp))]
+json.dump({url: {"ranks": ranks} for url in urls}, open(out, "w"), indent=1)
 PY
     fi
     [ -s "${LAYOUT}" ] && ROUTER_ARGS+=(--kv-hybrid-layout "${LAYOUT}")
     # --kv-event-topic (below) needs the served model too.
     [ "${#LAYOUT_URLS[@]}" -gt 0 ] && ROUTER_ARGS+=(--kv-event-model "${HF_MODEL}")
-    for f in "${EXP_DIR}"/pd_nodes/*; do
-        host=$(cat "$f"); url="http://${host}:${PORT}"
-        case "$f" in
-            *_prefill) ROUTER_ARGS+=(--prefill "${url}"); policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;;
+    for f in ${HEADS}; do
+        name=$(basename "$f"); name=${name%_0}
+        url="http://$(cat "$f"):${PORT}"
+        case "${name}" in
+            prefill_*) ROUTER_ARGS+=(--prefill "${url}"); policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;;
             *) ROUTER_ARGS+=(--decode "${url}"); policy=${ROUTER_DECODE_POLICY:-kv_aware} ;;
         esac
-        # KV events (live + replay) for prefix-reuse and load scoring; the router accepts them only
-        # for a stage whose policy is kv_aware.
-        [ "${policy}" == "kv_aware" ] && ROUTER_ARGS+=(--pd-kv-events "${url}=tcp://${host}:5557"
-                                                       --kv-event-replay-source "${url}=tcp://${host}:5558"
-                                                       --kv-event-topic "${url}=kv-events")
+        # KV events (live + replay, one endpoint per DP rank, on the node running that rank's
+        # engine) for prefix-reuse and load scoring; the router accepts them only for a stage whose
+        # policy is kv_aware.
+        if [ "${policy}" == "kv_aware" ]; then
+            live=(); replay=(); topics=()
+            for (( r = 0; r < VDP; r++ )); do
+                h=$(cat "${EXP_DIR}/pd_hosts/${name}_$(( r * VTP / 4 ))")
+                live+=("tcp://${h}:$(( 5557 + r ))"); replay+=("tcp://${h}:$(( 5700 + r ))"); topics+=(kv-events)
+            done
+            ROUTER_ARGS+=(--pd-kv-events "${url}=$(IFS=,; echo "${live[*]}")"
+                          --kv-event-replay-source "${url}=$(IFS=,; echo "${replay[*]}")"
+                          --kv-event-topic "${url}=$(IFS=,; echo "${topics[*]}")")
+        fi
     done
     cat > "${EXP_DIR}/config.env" <<EOF
 EXP_NAME=${EXP_NAME:-run}
 SLURM_JOB_ID=${SLURM_JOB_ID}
 TOKENIZER=${HF_MODEL}
-FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} PD=1 PREFILL_NODES=${P_NODES} PREFILL_TP=4 DECODE_TP=4 PREFIX_CACHING=${PREFIX_CACHING:-1} ROUTER=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router} ROUTER_PREFILL_POLICY=${ROUTER_PREFILL_POLICY:-kv_aware} ROUTER_DECODE_POLICY=${ROUTER_DECODE_POLICY:-kv_aware} ROUTER_KV_BLOCK=${HASH_BLOCK} ROUTER_KV_LAYOUT=${ROUTER_KV_LAYOUT:-} PROFILE=${PROFILE:-0}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} PD=1 PREFILL_NODES=${P_NODES} VLLM_PD_TP=${VTP} VLLM_PD_DP=${VDP} PREFIX_CACHING=${PREFIX_CACHING:-1} ROUTER=${VLLM_ROUTER_BIN:-tools/vllm-router/v0.1.18/vllm-router} ROUTER_PREFILL_POLICY=${ROUTER_PREFILL_POLICY:-kv_aware} ROUTER_DECODE_POLICY=${ROUTER_DECODE_POLICY:-kv_aware} ROUTER_KV_BLOCK=${HASH_BLOCK} ROUTER_KV_LAYOUT=${ROUTER_KV_LAYOUT:-} PROFILE=${PROFILE:-0}
 CMD=vllm serve ${ARGS[*]} ${PD_ARGS[*]}
 ROUTER_CMD=vllm-router ${ROUTER_ARGS[*]}
 EOF
@@ -353,6 +416,7 @@ EOF
     echo "Server ready."
     echo "Server reachable at: http://$(hostname):5000/v1"
     hostname > "${EXP_DIR}/host.tmp" && mv "${EXP_DIR}/host.tmp" "${EXP_DIR}/host"
+    [ "${PROFILE:-0}" == "1" ] && pd_profile_stop
     wait -n "${SERVER_PID}" "${ROUTER_PID}"
     touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
     exit 1
@@ -465,6 +529,12 @@ serve() {
         sleep 60
         kill -INT "${SERVER_PID}" 2>/dev/null
         wait "${SERVER_PID}"
+        # SQLite copies for analysis, with this nsys: the image installs a newer nsys than other
+        # images carry, and an older nsys cannot open its reports.
+        for rep in "${EXP_DIR}"/trace_node${NODE_RANK}*.nsys-rep; do
+            [ -f "${rep}" ] && nsys export --type sqlite --force-overwrite true -o "${rep%.nsys-rep}.sqlite" "${rep}" \
+                > /dev/null 2>&1
+        done
         exit 0
     fi
     wait "${SERVER_PID}"
