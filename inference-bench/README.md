@@ -70,7 +70,10 @@ the same per-GPU throughput and per-user speed as 64 GPUs of them (`EP`/`SEGMENT
 All four use the defaults (`nvls`, TRT-LLM BF16 routed MoE, async scheduling) plus bf16 combine and `MAMBA_RATIO=0.4`, with prefix caching off (`PREFIX_CACHING=0`: the short, distinct math prompts get no prefix hits). Ultra narrow EP also captures CUDA graphs only up to 512 tokens, for memory. Besides the knobs below, a config sets `NODES` (multi-node servers also get `--segment NODES`), `QOS` (all math servers use `short`, leaving the interactive QoS's small per-user node cap to the 1-node clients) and `TIME`.
 
 The client is the steady-state MATH workflow below; `configs/nanov3p5_smoke.env` instead runs the
-GSM8K smoke sweep (`CLIENT=smoke`).
+GSM8K smoke sweep (`CLIENT=smoke`). `CLIENT=swe_ramp` (`configs/disagg/*_swe.env`) ramps OpenSandbox
+SWE agents through `server/ramp_agents.sh`, one level per `BENCH` agent count for `RAMP_DURATION`
+each; it needs `OPENSANDBOX_API_KEY` (or `OPEN_SANDBOX_API_KEY`) in your shell, and
+`analysis/swe_ramp_summary.py <exp dir>` tabulates throughput, TTFT and TPOT per level.
 
 ## vLLM prefill/decode disaggregation
 
@@ -79,9 +82,14 @@ GSM8K smoke sweep (`CLIENT=smoke`).
 (`NixlConnector`, vLLM's hybrid-SSM P/D, https://vllm.ai/blog/2026-04-21-hybrid-ssm-disagg), and a
 front end on port 5000 that runs each request on both, so `client.sh` works unchanged.
 
-**Multi-node (the benchmark setup): one instance per node, behind vLLM's router.** The first
-`PREFILL_NODES` nodes each run a prefill instance (TP4, `kv_producer`), the rest a decode instance
-(TP4, `kv_consumer`). Node 0 also runs [vLLM's router](https://github.com/vllm-project/router)
+**Multi-node (the benchmark setup): instances behind vLLM's router.** The first `PREFILL_NODES`
+nodes run prefill instances (`kv_producer`), the rest decode instances (`kv_consumer`). Each
+instance is `VLLM_PD_TP` x `VLLM_PD_DP` GPUs with expert parallelism over all of them (default 4 x 1:
+one TP4 instance per node); one spanning several nodes runs as one vLLM world over them, as
+aggregated multi-node runs do (Ultra, matching the mcore layout: `VLLM_PD_TP=8 VLLM_PD_DP=4`, one
+instance per 8-node pool). With DP > 1 the router addresses each instance's DP ranks
+(`--intra-node-data-parallel-size`), and every DP rank's engine publishes its own KV events (vLLM
+offsets the ports by DP rank: live 5557 + r, replay 5700 + r). Node 0 also runs [vLLM's router](https://github.com/vllm-project/router)
 (`vllm-router --vllm-pd-disaggregation`) with the `kv_aware` policy on both stages: every instance
 publishes KV-cache events (ZMQ, ports 5557 / 5558) so the router scores prefill instances by prefix
 reuse and load, and decode instances by load.
@@ -110,7 +118,11 @@ router needed) fronts them:
 inference-bench/run.sh inference-bench/configs/disagg/nanov3p5_smoke.env FRAMEWORK=vllm
 ```
 
-Knobs (see the top of `server/launch_vllm.sh`): `PREFILL_NODES`, `PREFILL_GPUS`,
+`PROFILE=1` traces every instance under nsys (`trace_<role>_node<N>`, exported to SQLite at the end
+of the job); `client.sh` sends `/start_profile` and `/stop_profile` to each instance's API server,
+since the router does not forward them.
+
+Knobs (see the top of `server/launch_vllm.sh`): `PREFILL_NODES`, `VLLM_PD_TP`, `VLLM_PD_DP`, `PREFILL_GPUS`,
 `ROUTER_PREFILL_POLICY` / `ROUTER_DECODE_POLICY` (default `kv_aware`; `round_robin` etc.),
 `ROUTER_LOG_LEVEL`, `VLLM_ROUTER_BIN`, `PD_BLOCK_SIZE` (default 128), `PREFIX_CACHING`. Logs:
 `server_prefill_node<N>.log`, `server_decode_node<N>.log` and `router.log` (single node:

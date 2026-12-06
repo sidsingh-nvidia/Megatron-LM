@@ -3,6 +3,8 @@
 #SBATCH -N 1
 # GPU partitions reject GPU-less jobs; taking all 4 also keeps the node (and its CPUs) to ourselves.
 #SBATCH --gres=gpu:4
+# CPUs for the clients' processes (the SWE ramp runs up to ~20 agent processes on the host).
+#SBATCH --cpus-per-task=32
 #
 # Run a client from its own node against a server started by launch_minf.sh or launch_vllm.sh (without BENCH), so the
 # client does not share CPUs with rank 0's engine, frontend and coordinator. CLIENT=steady (the
@@ -21,7 +23,8 @@
 # Knobs: SERVER_JOB (required: the launch_minf.sh / launch_vllm.sh job id), CLIENT (steady | smoke |
 # sanity, the greedy checkable-answer prompts of sanity.py | inferencex, random-token prompts at
 # fixed IX_ISL / IX_OSL with IX_RANGE_RATIO and IX_PROMPTS_PER_CONC, see inferencex_client.py;
-# default steady),
+# swe_ramp, the OpenSandbox SWE-agent ramp of ramp_agents.sh at BENCH agent counts for
+# RAMP_DURATION each; default steady),
 # STEADY_WINDOWS (consecutive windows per level, one record each; default 1),
 # STEADY_IGNORE_EOS (1 = ignore EOS; with MAX_GEN_TOKENS every request has exactly that OSL),
 # STEADY_SAMPLE_INTERVAL (seconds between per-engine gauge samples into steady.engines.jsonl; 0 = off),
@@ -45,6 +48,39 @@ if [ -z "${INFERENCE_BENCH_INNER:-}" ]; then
     cd "${SLURM_SUBMIT_DIR:-$PWD}"
     source "${INFERENCE_BENCH_CONFIG:-inference-bench/cluster.env}"
     : "${SERVER_JOB:?set SERVER_JOB to the launch_minf.sh / launch_vllm.sh job id}" "${BENCH:?set BENCH, e.g. \"1 16 64\"}"
+    # CLIENT=swe_ramp: SWE-agent load (server/ramp_agents.sh, mini-swe-agent on OpenSandbox), one
+    # level per BENCH agent count for RAMP_DURATION each. Runs on the host, not in the container:
+    # the harness lives in its own venv (RAMP_HARNESS, RAMP_PYTHON). Needs OPENSANDBOX_API_KEY in
+    # (or OPEN_SANDBOX_API_KEY) in the submitting shell (run.sh exports it). Output: <exp dir>/ramp/w<N>/.
+    if [ "${CLIENT:-}" == "swe_ramp" ]; then
+        export OPENSANDBOX_API_KEY=${OPENSANDBOX_API_KEY:-${OPEN_SANDBOX_API_KEY:-}}
+        : "${OPENSANDBOX_API_KEY:?CLIENT=swe_ramp needs OPENSANDBOX_API_KEY (or OPEN_SANDBOX_API_KEY) in the submitting shell}"
+        EXP_DIR=
+        until [ -n "${EXP_DIR}" ]; do
+            EXP_DIR=$(dirname "$(grep -lx "SLURM_JOB_ID=${SERVER_JOB}" inference-bench/experiments/*/config.env 2>/dev/null | head -1)" 2>/dev/null)
+            [ "${EXP_DIR}" == "." ] && EXP_DIR=
+            [ -z "${EXP_DIR}" ] && sleep 30
+        done
+        until [ -s "${EXP_DIR}/host" ]; do
+            [ -f "${EXP_DIR}/done" ] && { echo "Server exited before becoming ready; see ${EXP_DIR}"; exit 1; }
+            sleep 30
+        done
+        # vLLM only serves its model's name; the mcore server takes any.
+        MODEL=openai/model
+        grep -q "^FRAMEWORK=vllm" "${EXP_DIR}/config.env" && \
+            MODEL=openai/$(sed -n 's/^TOKENIZER=//p' "${EXP_DIR}/config.env")
+        echo "CLIENT_JOB=${SLURM_JOB_ID} CLIENT_HOST=$(hostname) CLIENT=swe_ramp LEVELS=${BENCH} RAMP_DURATION=${RAMP_DURATION:-5m} RAMP_MODEL=${MODEL}" >> "${EXP_DIR}/config.env"
+        SERVER="$(cat "${EXP_DIR}/host"):5000" MODEL="${MODEL}" LEVELS="${BENCH}" \
+            DURATION="${RAMP_DURATION:-5m}" OUT="${PWD}/${EXP_DIR}/ramp" WANDB_MODE=disabled \
+            OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-https://k8s-opensand-opensand-6b4cff3a21-1bdfa951f626dc97.elb.us-east-2.amazonaws.com}" \
+            OPENSANDBOX_INSECURE_SKIP_TLS_VERIFY=true \
+            ${RAMP_HARNESS:+HARNESS="${RAMP_HARNESS}"} ${RAMP_PYTHON:+PYTHON="${RAMP_PYTHON}"} \
+            bash inference-bench/server/ramp_agents.sh 2>&1 | tee "${EXP_DIR}/bench.log"
+        status=${PIPESTATUS[0]}
+        touch "${EXP_DIR}/done"
+        [ "${KEEP_SERVER:-0}" != "1" ] && scancel --signal=TERM "${SERVER_JOB}"
+        exit ${status}
+    fi
     export INFERENCE_BENCH_INNER=1
     # Private copy, as in launch_minf.sh.
     COPY="inference-bench/experiments/.client_${SLURM_JOB_ID:-$$}.sh"
@@ -157,6 +193,8 @@ else
         --out "${EXP_DIR}/bench.json" \
         --pause "${BENCH_PAUSE:-0}" \
         $([ "${PROFILE:-0}" == "1" ] && { [ "${PROFILE_ALL:-0}" == "1" ] && echo --profile-all || echo --profile; }) \
+        $([ "${PROFILE:-0}" == "1" ] && ls "${EXP_DIR}"/pd_hosts/*_0 > /dev/null 2>&1 && \
+            echo --profile-servers $(for f in "${EXP_DIR}"/pd_hosts/*_0; do echo "http://$(cat "$f"):8000"; done)) \
         2>&1 | tee "${EXP_DIR}/bench.log"
     status=${PIPESTATUS[0]}
 fi
