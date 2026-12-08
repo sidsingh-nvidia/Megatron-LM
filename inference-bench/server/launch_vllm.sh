@@ -18,7 +18,7 @@
 #
 # Knobs (environment variables):
 #   MODEL           nanov3p5 | superv3 | ultrav3 | dsv41flash          (default: nanov3p5)
-#                   dsv41flash: DeepSeek-V4.1-Flash, its own FP8 checkpoint (MXFP8 linears, MXFP4
+#                   dsv41flash: DeepSeek-V4.1-Flash (DSV41_MODEL overrides), its own FP8 checkpoint (MXFP8 linears, MXFP4
 #                   experts); the router's hybrid cache layout (PD=1) is Nemotron-only, so it is skipped
 #   TP              tensor parallel size per DP rank; > 4 spans nodes   (default: 4; ultrav3, dsv41flash: 8)
 #   PREFIX_CACHING  1 = vLLM prefix caching                            (default: 1)
@@ -160,8 +160,9 @@ case "${MODEL:-nanov3p5}" in
     nanov3p5) HF_MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 ;;
     superv3) HF_MODEL=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 ;;
     ultrav3) HF_MODEL=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16 ;;
-    # The FP8 checkpoint vLLM's GB200 PD recipe serves (recipes.vllm.ai, DeepSeek-V4.1-Flash).
-    dsv41flash) HF_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017 ;;
+    # FP8 checkpoint (MXFP8 linears, MXFP4 experts). vLLM's GB200 PD recipe serves the -1017
+    # revision; its benchmarks were measured on an earlier one. Same architecture and format.
+    dsv41flash) HF_MODEL=${DSV41_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash} ;;
     *) echo "Unknown MODEL ${MODEL}"; exit 1 ;;
 esac
 
@@ -171,9 +172,27 @@ case "${MODEL:-nanov3p5}" in ultrav3|dsv41flash) TP=${TP:-8} ;; *) TP=${TP:-4} ;
 # has its own tokenizer (chat encoding), reasoning and tool-call parsers in vLLM.
 if [ "${MODEL:-nanov3p5}" == "dsv41flash" ]; then
     NEMOTRON_H=0
-    # Text only, as vLLM's verified GB200 runs (the vision encoder is never loaded).
-    MODEL_ARGS=(--tokenizer-mode deepseek_v41 --language-model-only)
-    export VLLM_DEEP_GEMM_WARMUP=skip
+    # Text only, as vLLM's verified GB200 runs (the vision encoder is never loaded). Engine
+    # settings from InferenceX's GB200 DeepSeek-V4.1-Flash config: compiled forward (vLLM
+    # otherwise runs this model uncompiled), FlashInfer sparse-MLA attention with an MXFP4 indexer
+    # cache, FP8 KV cache, Engram tables offloaded to CPU memory, the V2 model runner and the Rust
+    # frontend. Decode instances (PD=1) override the CUDA graph mode below.
+    MODEL_ARGS=(--tokenizer-mode deepseek_v41 --language-model-only
+        --compilation-config '{"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_AND_PIECEWISE"}'
+        --attention-config '{"backend":"FLASHINFER_MLA_SPARSE_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+        --kernel-config '{"enable_flashinfer_autotune":true,"sparse_indexer_topk_backend":"deep_select"}'
+        --kv-cache-dtype fp8
+        --engram-config '{"cpu_offload":true,"use_thp":true}')
+    # DSV41_SPEC=<n> (default 5; 0 = off): speculative decoding with the checkpoint's own DSpark
+    # draft, n tokens per step, standard rejection sampling (real acceptance; InferenceX's config
+    # uses synthetic acceptance, which only models the acceptance rate).
+    if [ "${DSV41_SPEC:-5}" != "0" ]; then
+        MODEL_ARGS+=(--speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":${DSV41_SPEC:-5},\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"standard\"}")
+    fi
+    # DSV41_RUST_FRONTEND=1 (default 0): InferenceX's Rust frontend. It ignores
+    # --enable-auto-tool-choice ("currently has no effect in Rust frontend"), which agents need, and
+    # under PD the router's requests to its prefill instance failed with broken pipes.
+    export VLLM_DEEP_GEMM_WARMUP=skip VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_RUST_FRONTEND=${DSV41_RUST_FRONTEND:-0}
     PARSER_ARGS=(--reasoning-parser deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41)
 else
     NEMOTRON_H=1
@@ -199,7 +218,8 @@ ARGS=(
 # long reasoning outputs) the TRT-LLM-gen kernel slows down: the whole batch waits for the longest
 # context. On Ultra wide EP (BF16) planned decode lowered TPOT p50 by 4 / 6 / 13 % at 4 / 8 / 16
 # requests per GPU and raised it by 6 % at 2 per GPU.
-ARGS+=(--attention-config.use_trtllm_attention false)
+# (Nemotron only: DeepSeek V4.1 sets its own sparse-MLA attention config above.)
+[ "${NEMOTRON_H}" == "1" ] && ARGS+=(--attention-config.use_trtllm_attention false)
 # NVLINK_AGRS=1 runs over allgather_reducescatter, whose manager the plugin replaces.
 [ "${NVLINK_AGRS:-0}" == "1" ] && ARGS+=(--all2all-backend allgather_reducescatter)
 [ "${PROFILE:-0}" == "1" ] && ARGS+=(--profiler-config.profiler cuda)
@@ -273,8 +293,15 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0
     PORT=8000
     # vLLM offsets both event ports by the engine's DP rank: live 5557 + r, replay 5700 + r (clear of
-    # each other and of NIXL's side channel at 5600 + r).
-    EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5700","topic":"kv-events"}'
+    # each other and of NIXL's side channel at 5600 + r). Bind them to this node's address, not
+    # tcp://*: the router checks its configured sources against the instance's /kv_event_sources and
+    # resolves a wildcard there to the instance's head node, so a DP rank on any other node of a
+    # multi-node instance never matched ("configured hybrid event sources do not match worker") and
+    # the router dropped every rank's KV events.
+    NODE_IP=$(getent hosts "$(hostname)" | awk '{print $1}' | head -1)
+    mkdir -p "${EXP_DIR}/pd_hosts"
+    echo "${NODE_IP}" > "${EXP_DIR}/pd_hosts/ip_$(hostname)"
+    EVENTS="{\"enable_kv_cache_events\":true,\"publisher\":\"zmq\",\"endpoint\":\"tcp://${NODE_IP}:5557\",\"replay_endpoint\":\"tcp://${NODE_IP}:5700\",\"topic\":\"kv-events\"}"
     PD_ARGS=(
         --tensor-parallel-size "${VTP}" --data-parallel-size "${VDP}" --port "${PORT}"
         --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"${KV_ROLE}\"}"
@@ -289,7 +316,7 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     )
     # vLLM's DeepSeek-V4.1 PD recipe: decode instances capture full decode-only CUDA graphs.
     [ "${NEMOTRON_H}" == "0" ] && [ "${ROLE}" == "decode" ] && \
-        PD_ARGS+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}')
+        PD_ARGS+=(--compilation-config '{"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_DECODE_ONLY"}')
     LOG="${SCRATCH}/server_${ROLE}_node${NODE_RANK}.log"
     trap 'exit 0' TERM
     trap '[ -n "${SERVER_PID:-}" ] && kill -TERM "${SERVER_PID}" 2>/dev/null
@@ -360,6 +387,14 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     CFG=$(ls "${EXP_DIR}"/cache_config_prefill_*.txt | head -1)
     HASH_BLOCK=$(label hash_block_size "${CFG}")
     [ -n "${HASH_BLOCK}" ] || HASH_BLOCK=$(label block_size "${CFG}")
+    # DeepSeek-V4.1 (cache config reports no hash block size): vLLM hashes at the GCD of its
+    # prefix-cacheable groups' block sizes, every group but the last (the compressor's scratch
+    # buffer). Without bounded SWA replay (see the layout below) that includes the 32-token
+    # sliding-window groups, so 32, not --block-size.
+    if [ "${MODEL:-nanov3p5}" == "dsv41flash" ]; then
+        HASH_BLOCK=$(sed -n 's/.*kv cache group sizes (\([0-9, ]*\)).*/\1/p' "${LOG}" | head -1 | tr -d ' ' |
+            python3 -c "import math, sys; print(math.gcd(*map(int, sys.stdin.read().split(',')[:-1])))")
+    fi
     ROUTER_ARGS=(--vllm-pd-disaggregation --host 0.0.0.0 --port 5000 --kv-connector nixl
                  --prefill-policy "${ROUTER_PREFILL_POLICY:-kv_aware}"
                  --decode-policy "${ROUTER_DECODE_POLICY:-kv_aware}"
@@ -375,7 +410,11 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     # which takes a layout: the prefix-hash block size and seed, and the KV cache groups in vLLM's
     # order. Nemotron's groups (vLLM's "kv cache group sizes (...)" log line) are the Mamba layers
     # split into groups of the attention-layer count, then one full-attention group: Mamba comes
-    # first in the layer order. One rank entry per DP rank. ROUTER_KV_LAYOUT replaces it with a file.
+    # first in the layer order. DeepSeek-V4.1's are the sliding-window (128-token) MLA layers, the
+    # compressed sparse MLA cache (2 tokens per state), then the compressor's scratch buffer. With
+    # TP > 1 under EP (sequence-parallel MoE) vLLM turns its bounded SWA replay off, so the router
+    # profile for DeepSeek-V4.1-Flash minus prefix_replay_tokens. One rank entry per DP rank.
+    # ROUTER_KV_LAYOUT replaces it with a file.
     GROUP_BLOCKS=$(sed -n 's/.*kv cache group sizes (\([0-9, ]*\)).*/\1/p' "${LOG}" | head -1 | tr -d ' ')
     LAYOUT=${ROUTER_KV_LAYOUT:-${EXP_DIR}/router_kv_layout.json}
     LAYOUT_URLS=()
@@ -383,15 +422,22 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         case "$(basename "$f")" in prefill_*) policy=${ROUTER_PREFILL_POLICY:-kv_aware} ;; *) policy=${ROUTER_DECODE_POLICY:-kv_aware} ;; esac
         [ "${policy}" == "kv_aware" ] && LAYOUT_URLS+=("http://$(cat "$f"):${PORT}")
     done
-    if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ "${NEMOTRON_H}" == "1" ] && [ -n "${GROUP_BLOCKS}" ] && \
+    if [ -z "${ROUTER_KV_LAYOUT:-}" ] && [ -n "${GROUP_BLOCKS}" ] && \
         [ "${#LAYOUT_URLS[@]}" -gt 0 ]; then
         python3 - "${LAYOUT}" "${HF_MODEL}" "${HASH_BLOCK}" "${GROUP_BLOCKS}" "${PYTHONHASHSEED:-vllm-none-hash}" \
-            "${VDP}" "${LAYOUT_URLS[@]}" <<'PY'
+            "${VDP}" "${MODEL:-nanov3p5}" "${LAYOUT_URLS[@]}" <<'PY'
 import json, sys
-out, model, hash_block, blocks, seed, dp, *urls = sys.argv[1:]
+out, model, hash_block, blocks, seed, dp, alias, *urls = sys.argv[1:]
 blocks = [int(b) for b in blocks.split(",") if b]
-groups = [{"kind": "mamba", "block_size": b, "mamba_cache_mode": "align"} for b in blocks[:-1]]
-groups.append({"kind": "full_attention", "block_size": blocks[-1]})
+if alias == "dsv41flash":
+    groups = [{"kind": "sliding_window_mla", "block_size": b, "sliding_window": 128}
+              for b in blocks[:-2]]
+    groups.append({"kind": "mla_attention", "block_size": blocks[-2], "cache_role": "sparse",
+                   "tokens_per_state": "2"})
+    groups.append({"kind": "scratch", "block_size": blocks[-1], "tokens_per_state": "1"})
+else:
+    groups = [{"kind": "mamba", "block_size": b, "mamba_cache_mode": "align"} for b in blocks[:-1]]
+    groups.append({"kind": "full_attention", "block_size": blocks[-1]})
 ranks = [{"rank": r, "model": model, "hash_block_size": int(hash_block), "hash_seed": seed,
           "partial_hash_hits": False, "speculative_tokens": 0, "groups": groups}
          for r in range(int(dp))]
@@ -415,7 +461,9 @@ PY
             live=(); replay=(); topics=()
             for (( r = 0; r < VDP; r++ )); do
                 h=$(cat "${EXP_DIR}/pd_hosts/${name}_$(( r * VTP / 4 ))")
-                live+=("tcp://${h}:$(( 5557 + r ))"); replay+=("tcp://${h}:$(( 5700 + r ))"); topics+=(kv-events)
+                # The address that rank's node bound its publishers to (see EVENTS).
+                ip=$(cat "${EXP_DIR}/pd_hosts/ip_${h}")
+                live+=("tcp://${ip}:$(( 5557 + r ))"); replay+=("tcp://${ip}:$(( 5700 + r ))"); topics+=(kv-events)
             done
             ROUTER_ARGS+=(--pd-kv-events "${url}=$(IFS=,; echo "${live[*]}")"
                           --kv-event-replay-source "${url}=$(IFS=,; echo "${replay[*]}")"
@@ -574,8 +622,11 @@ serve() {
 
 [ "${NODE_RANK}" != "0" ] && serve
 
-# Node 0: wait for the API server, then advertise it to client.sh.
-until grep -q "Application startup complete." "${LOG}" 2>/dev/null; do
+# Node 0: wait for the API server, then advertise it to client.sh. The Python (uvicorn) frontend
+# logs "Application startup complete.", the Rust one (VLLM_USE_RUST_FRONTEND=1) "OpenAI server is
+# ready to accept requests".
+until grep -q -e "Application startup complete." -e "OpenAI server is ready to accept requests" \
+        "${LOG}" 2>/dev/null; do
     if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
         echo "Server exited during startup; see ${EXP_DIR}/server_node${NODE_RANK}.log"
         touch "${EXP_DIR}/server_failed" "${EXP_DIR}/done"
