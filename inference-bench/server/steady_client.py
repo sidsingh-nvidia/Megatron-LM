@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rollouts"))
 from collect_rollouts import PROMPT_SUFFIX, load_rows  # noqa: E402
@@ -110,6 +111,8 @@ def diff_histograms(h0, h1):
 
 
 STEP_MIX_FIELDS = ("steps", "tokens", "wall_ms")
+# Server counters of a window without server metrics (see read_metrics_or_none).
+_NO_METRICS = {**dict.fromkeys(VLLM_METRICS.values(), 0.0), "step_time_ms": {}, "step_mix": {}}
 
 
 def parse_step_mix(text):
@@ -192,6 +195,16 @@ def read_engine_gauges(server, names=("requests_running", "requests_waiting", "k
     return out
 
 
+def read_metrics_or_none(server):
+    """read_metrics, or None when the server has no /metrics, e.g. vLLM's router in front of a P/D
+    deployment (HTTP 405)."""
+    try:
+        return read_metrics(server)
+    except urllib.error.HTTPError as e:
+        print(f"no server metrics at {server}/metrics ({e}); using client-side counts", flush=True)
+        return None
+
+
 def read_metrics(server):
     """The server's mcore:* metrics (or vLLM's equivalents). mcore prints each metric per
     engine (labeled) and as an unlabeled total, so the total is used when present; vLLM prints
@@ -263,6 +276,10 @@ def main():
                          "at high concurrency)")
     ap.add_argument("--dataset", choices=["math", "wildchat"], default="math",
                     help="math: the 160-problem math blend; wildchat: WildChat-1M first user turns")
+    ap.add_argument("--nonce-prefix", action="store_true",
+                    help="start every prompt with a random 8-hex-character nonce, so that no request "
+                         "shares a prefix with another (beyond the chat template's) and prefix "
+                         "caching finds no hits, while it stays enabled (P/D hand-off needs it)")
     ap.add_argument("--profile-level", type=int, default=0,
                     help="concurrency level to profile (must be the last level): after its warmup "
                          "and --profile-after seconds, POST /start_profile, wait --profile-window "
@@ -364,7 +381,10 @@ def main():
         with next_row.get_lock():
             row = rows[next_row.value % len(rows)]
             next_row.value += 1
-        payload = {"messages": [{"role": "user", "content": row["content"]}]}
+        content = row["content"]
+        if args.nonce_prefix:
+            content = f"[{uuid.uuid4().hex[:8]}] {content}"
+        payload = {"messages": [{"role": "user", "content": content}]}
         if args.max_tokens > 0:
             payload["max_tokens"] = args.max_tokens
         if args.ignore_eos:
@@ -525,14 +545,17 @@ def main():
             print(f"{time.time():.3f} level c={c}: stop_profile: "
                   f"{post_profile(args.server, '/stop_profile')}", flush=True)
             break
-        m0, t0 = read_metrics(args.server), time.time()
+        m0, t0 = read_metrics_or_none(args.server), time.time()
         for window in range(args.windows):
             if stop.wait(args.window):
                 break
-            m1, t1 = read_metrics(args.server), time.time()
+            m1, t1 = (read_metrics_or_none(args.server) if m0 is not None else None), time.time()
             dt = t1 - t0
             with lock:
                 done = [r for r in completed if t0 <= r[1] <= t1]
+            # Without server metrics, every server counter reads 0 and the output tokens/s
+            # counts the output of the requests that finished in the window.
+            m0_, m1_ = (m0, m1) if m1 is not None else (_NO_METRICS, _NO_METRICS)
             tpot_ms = [1000.0 * (r[1] - r[0]) / r[2] for r in done if r[2] > 0]
             rec = {
                 "concurrency": c,
@@ -542,14 +565,16 @@ def main():
                 # Absolute bounds, to pool <out>.requests.jsonl over a level's windows.
                 "window_t0": round(t0, 3),
                 "window_t1": round(t1, 3),
-                "output_tok_s": (m1["generation_tokens_total"] - m0["generation_tokens_total"]) / dt,
-                "prompt_tok_s": (m1["prompt_tokens_total"] - m0["prompt_tokens_total"]) / dt,
-                "cached_prompt_tok_s": (m1["prompt_tokens_cached_total"] - m0["prompt_tokens_cached_total"]) / dt,
-                "requests_finished": int(m1["requests_finished_total"] - m0["requests_finished_total"]),
-                "prefill_handoffs": int(m1["prefill_handoffs_total"] - m0["prefill_handoffs_total"]),
-                "engine_steps": int(m1["engine_steps_total"] - m0["engine_steps_total"]),
-                "running_at_end": int(m1["requests_running"]),
-                "waiting_at_end": int(m1["requests_waiting"]),
+                "output_tok_s": ((m1_["generation_tokens_total"] - m0_["generation_tokens_total"]) / dt
+                                 if m1 is not None else sum(r[2] for r in done) / dt),
+                "server_metrics": m1 is not None,
+                "prompt_tok_s": (m1_["prompt_tokens_total"] - m0_["prompt_tokens_total"]) / dt,
+                "cached_prompt_tok_s": (m1_["prompt_tokens_cached_total"] - m0_["prompt_tokens_cached_total"]) / dt,
+                "requests_finished": int(m1_["requests_finished_total"] - m0_["requests_finished_total"]),
+                "prefill_handoffs": int(m1_["prefill_handoffs_total"] - m0_["prefill_handoffs_total"]),
+                "engine_steps": int(m1_["engine_steps_total"] - m0_["engine_steps_total"]),
+                "running_at_end": int(m1_["requests_running"]),
+                "waiting_at_end": int(m1_["requests_waiting"]),
                 "client_finished": len(done),
                 "tpot_ms_p50": percentile(tpot_ms, 0.5),
                 "tpot_ms_mean": sum(tpot_ms) / len(tpot_ms) if tpot_ms else float("nan"),
@@ -574,10 +599,10 @@ def main():
             # Cross-check only: equals the per-user rate only if every worker is always decoding.
             rec["output_tok_s_over_c"] = rec["output_tok_s"] / c
             # Timed (logging) steps in the window by class, per engine and summed ("all").
-            rec["step_time_ms"] = diff_histograms(m0["step_time_ms"], m1["step_time_ms"])
+            rec["step_time_ms"] = diff_histograms(m0_["step_time_ms"], m1_["step_time_ms"])
             # Every step in the window by class (count, tokens, host wall time), per engine,
             # summed ("all") and, behind a disaggregated frontend, per pool.
-            rec["step_mix"] = diff_step_mix(m0["step_mix"], m1["step_mix"])
+            rec["step_mix"] = diff_step_mix(m0_["step_mix"], m1_["step_mix"])
             out.write(json.dumps(rec) + "\n")
             out.flush()
             print(f"c={c:5d}  output {rec['output_tok_s']:9.1f} tok/s  "

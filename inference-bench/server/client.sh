@@ -32,6 +32,7 @@
 # in-flight requests as asyncio tasks on one aiohttp session, as vllm bench serve does; default 0),
 # STEADY_PROFILE_LEVEL / STEADY_PROFILE_AFTER / STEADY_PROFILE_WINDOW (with PROFILE=1: profile
 # that steady level, the last one, for WINDOW s starting AFTER s past its warmup; default -, 120, 5),
+# STEADY_NONCE (1 = a random nonce in front of every prompt: no prefix-cache hits; default 0),
 # STEADY_DATASET (steady prompts: math | wildchat; default math), STEADY_STREAM_INTERVAL (with
 # STEADY_STREAM=1: tokens per streamed chunk after the first; default 1), STEADY_STREAM (1 = stream
 # responses, which also records TTFT; default 0),
@@ -160,7 +161,7 @@ elif [ "${CLIENT:-steady}" == "inferencex" ]; then
         2>&1 | tee "${EXP_DIR}/bench.log"
     status=${PIPESTATUS[0]}
 elif [ "${CLIENT:-steady}" == "steady" ]; then
-    echo "CLIENT=steady STEADY_DATASET=${STEADY_DATASET:-math} STEADY_STREAM=${STEADY_STREAM:-0} STEADY_STREAM_INTERVAL=${STEADY_STREAM_INTERVAL:-1} STEADY_IGNORE_EOS=${STEADY_IGNORE_EOS:-0} STEADY_WINDOWS=${STEADY_WINDOWS:-1} STEADY_SAMPLE_INTERVAL=${STEADY_SAMPLE_INTERVAL:-0} STEADY_WARMUP=${STEADY_WARMUP:-60} STEADY_WINDOW=${STEADY_WINDOW:-300} MAX_GEN_TOKENS=${MAX_GEN_TOKENS:-0}" >> "${EXP_DIR}/config.env"
+    echo "CLIENT=steady STEADY_DATASET=${STEADY_DATASET:-math} STEADY_STREAM=${STEADY_STREAM:-0} STEADY_STREAM_INTERVAL=${STEADY_STREAM_INTERVAL:-1} STEADY_IGNORE_EOS=${STEADY_IGNORE_EOS:-0} STEADY_WINDOWS=${STEADY_WINDOWS:-1} STEADY_SAMPLE_INTERVAL=${STEADY_SAMPLE_INTERVAL:-0} STEADY_WARMUP=${STEADY_WARMUP:-60} STEADY_WINDOW=${STEADY_WINDOW:-300} STEADY_NONCE=${STEADY_NONCE:-0} MAX_GEN_TOKENS=${MAX_GEN_TOKENS:-0}" >> "${EXP_DIR}/config.env"
     python3 -u inference-bench/server/steady_client.py \
         --server "${SERVER}" \
         --concurrency ${BENCH} \
@@ -168,6 +169,7 @@ elif [ "${CLIENT:-steady}" == "steady" ]; then
         --window "${STEADY_WINDOW:-300}" \
         --max-tokens "${MAX_GEN_TOKENS:-0}" \
         --dataset "${STEADY_DATASET:-math}" \
+        $([ "${STEADY_NONCE:-0}" == "1" ] && echo --nonce-prefix) \
         --windows "${STEADY_WINDOWS:-1}" \
         --sample-interval "${STEADY_SAMPLE_INTERVAL:-0}" \
         --procs "${STEADY_PROCS:-1}" \

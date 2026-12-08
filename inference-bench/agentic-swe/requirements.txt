@@ -1,0 +1,7 @@
+# Versions of the venv the ISC-paper SWE runs used (Python 3.13).
+mini-swe-agent==2.4.6
+opensandbox==1.2.1
+litellm==1.110.1
+openai==3.56.0
+datasets==5.2.0
+wandb==0.31.0
