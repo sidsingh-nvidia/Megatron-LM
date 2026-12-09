@@ -747,10 +747,10 @@ class RequestIntakeMixin:
     @property
     def _inline_kv_import_admission(self) -> bool:
         """Admit completed disaggregated KV imports inside the async overlap step, as trailing
-        rows of the successor forward, instead of forcing a no-overlap step
-        (MCORE_INLINE_KV_IMPORT_ADMISSION=1; not with speculative decoding)."""
+        rows of the successor forward, instead of forcing a no-overlap step. On by default;
+        MCORE_DISABLE_INLINE_KV_IMPORT_ADMISSION=1 turns it off. Not with speculative decoding."""
         return (
-            os.environ.get("MCORE_INLINE_KV_IMPORT_ADMISSION", "0") == "1"
+            os.environ.get("MCORE_DISABLE_INLINE_KV_IMPORT_ADMISSION", "0") != "1"
             and self.context.num_speculative_tokens == 0
             and not getattr(self.context, "enable_mtp_kv_cache", False)
         )
