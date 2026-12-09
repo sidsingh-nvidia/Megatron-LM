@@ -73,6 +73,41 @@ class TestTrtllmBf16RoutedMoe:
         assert torch.all(out[valid:] == 7.0)
 
 
+    @pytest.mark.parametrize("valid,rows", [(1, 8), (37, 64), (64, 64)])
+    def test_gathered_stale_tail_masked(self, valid, rows):
+        """A gathered packed buffer whose rows past valid_tokens keep an earlier step's routing
+        (real expert ids): mask_packed_tail routes them to -1, and the output matches the
+        reference."""
+        from flashinfer.fused_moe.core import ActivationType
+
+        torch.manual_seed(valid)
+        num_experts, local, offset, topk, hidden, inter, buffer_rows = 64, 8, 16, 6, 512, 320, 256
+        fc1 = (torch.randn(local, inter, hidden, device="cuda") * hidden**-0.5).bfloat16()
+        fc2 = (torch.randn(local, hidden, inter, device="cuda") * inter**-0.5).bfloat16()
+        w1, w2, padded = trtllm_bf16.build_trtllm_weights(fc1, fc2, gated=False)
+        h = (torch.randn(buffer_rows, hidden, device="cuda") * 0.5).bfloat16()
+        # Every row holds live-looking routing onto local experts, as after a larger step.
+        r = torch.randint(offset, offset + local, (buffer_rows, topk), device="cuda")
+        p = torch.rand(buffer_rows, topk, device="cuda")
+        r[:valid] = torch.rand(valid, num_experts, device="cuda").topk(topk, dim=1).indices
+        p[:valid] = p[:valid] / p[:valid].sum(1, keepdim=True)
+        out = torch.full((buffer_rows, hidden), 7.0, device="cuda", dtype=torch.float32)
+        valid_t = torch.tensor([valid], dtype=torch.int32, device="cuda")
+
+        with torch.inference_mode():
+            packed = trtllm_bf16.pack_routing(r, p)  # the gathered buffer: no per-rank mask
+            trtllm_bf16.mask_packed_tail(packed, valid_t, rows)
+            trtllm_bf16.trtllm_routed_moe_forward(
+                h, packed, w1, w2,
+                num_experts=num_experts, local_expert_offset=offset, intermediate_size=padded,
+                activation_type=ActivationType.Relu2.value, rows=rows, out=out, valid_tokens=valid_t,
+            )
+        torch.cuda.synchronize()
+        assert torch.all(packed[valid:rows] == -1 << 16)
+        ref = _reference(h[:valid], r[:valid], p[:valid], fc1, fc2, offset)
+        assert (out[:valid] - ref).norm() / ref.norm().clamp_min(1e-6) < 2e-2
+        assert torch.all(out[valid:] == 7.0)
+
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
     @pytest.mark.parametrize("valid,rows", [(1, 8), (37, 64), (64, 64)])
     def test_mxfp8_matches_routed_mxfp8_and_reference(self, out_dtype, valid, rows):
@@ -156,6 +191,21 @@ class TestPackRouting:
             ref[max(0, real - offset):] = -1 << 16
         got = trtllm_bf16.pack_routing(ids, probs, real_t, row_offset=offset)
         assert torch.equal(got, ref)
+
+    # (buffer rows, topk, valid tokens, host rows bound): the bound may exceed the buffer.
+    @pytest.mark.parametrize(
+        "buffer_rows,topk,valid,rows",
+        [(64, 22, 37, 64), (64, 22, 37, 48), (64, 6, 64, 64), (64, 6, 70, 64), (64, 22, 0, 200)],
+    )
+    def test_mask_packed_tail(self, buffer_rows, topk, valid, rows):
+        """Rows [valid, rows) become expert -1; rows before valid and past rows are untouched."""
+        torch.manual_seed(buffer_rows + valid)
+        packed = torch.randint(0, 1 << 30, (buffer_rows, topk), dtype=torch.int32, device="cuda")
+        ref = packed.clone()
+        ref[valid:min(rows, buffer_rows)] = -1 << 16
+        valid_t = torch.tensor([valid], dtype=torch.int32, device="cuda")
+        trtllm_bf16.mask_packed_tail(packed, valid_t, rows)
+        assert torch.equal(packed, ref)
 
 
 class _FakeGroup:
