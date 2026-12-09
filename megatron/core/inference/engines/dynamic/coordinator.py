@@ -923,6 +923,10 @@ class CoordinatorMixin:
                 nvtx_range_push("add_request_with_kv_handoff")
                 try:
                     prompt = msgpack.unpackb(message[1], raw=False)
+                    if isinstance(prompt, (bytes, bytearray)):
+                        # A native prefill engine sends raw int64 token bytes; external control
+                        # planes may still send a token list.
+                        prompt = torch.frombuffer(bytearray(prompt), dtype=torch.int64)
                     src_block_ids = msgpack.unpackb(message[2], raw=False)
                     offload_params = (
                         msgpack.unpackb(message[3], raw=False) if len(message) > 3 else None

@@ -878,7 +878,11 @@ class InferenceStateHandoffMixin:
                 f"expected {expected_log_probs}, got {len(resume_log_probs)}"
             )
 
-        prompt_tensor = torch.tensor(prompt, dtype=torch.int64)
+        prompt_tensor = (
+            prompt.to(torch.int64)
+            if isinstance(prompt, torch.Tensor)
+            else torch.tensor(prompt, dtype=torch.int64)
+        )
         hashes = compute_block_hashes_batched(
             prompt_tensor, self.context.block_size_tokens, cache_salt=kv_meta.get("block_hash_salt")
         )
