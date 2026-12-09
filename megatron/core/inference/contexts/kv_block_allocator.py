@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
 from typing import Callable, Optional, Tuple
 
 import numpy as np
@@ -384,7 +385,17 @@ class KVBlockAllocator:
         """
         if self.pc_state is None:
             return False
-        result = self.pc_state.try_lru_evict_for_pool(num_blocks_needed)
+        # One eviction pass costs O(cached blocks) however few blocks it frees (see
+        # find_lru_evictable), so free a batch at once: taking the next least-recently-used
+        # blocks a little early amortizes the pass over many allocations. The order is the
+        # same LRU order; only the amount differs. MCORE_KV_LRU_EVICT_BATCH overrides the
+        # batch (in blocks; 0 = evict only what is needed).
+        batch = int(os.environ.get("MCORE_KV_LRU_EVICT_BATCH", max(1, self.pool_size // 64)))
+        result = None
+        if batch > num_blocks_needed:
+            result = self.pc_state.try_lru_evict_for_pool(batch)
+        if result is None:
+            result = self.pc_state.try_lru_evict_for_pool(num_blocks_needed)
         if result is None:
             return False
         victims, hashes = result
