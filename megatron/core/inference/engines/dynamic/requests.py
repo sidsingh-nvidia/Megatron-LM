@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+import os
 import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
@@ -744,6 +745,17 @@ class RequestIntakeMixin:
             and token_capacity_available
         )
 
+    @property
+    def _inline_kv_import_admission(self) -> bool:
+        """Admit completed disaggregated KV imports inside the async overlap step, as trailing
+        rows of the successor forward, instead of forcing a no-overlap step. On by default;
+        MCORE_DISABLE_INLINE_KV_IMPORT_ADMISSION=1 turns it off. Not with speculative decoding."""
+        return (
+            os.environ.get("MCORE_DISABLE_INLINE_KV_IMPORT_ADMISSION", "0") != "1"
+            and self.context.num_speculative_tokens == 0
+            and not getattr(self.context, "enable_mtp_kv_cache", False)
+        )
+
     def _should_run_async_sched_overlap(self) -> bool:
         """Return whether this step should use overlap ordering.
 
@@ -756,7 +768,12 @@ class RequestIntakeMixin:
         # lifecycle bookkeeping before preparing the next batch.
         if not self.context.can_prepare_requests():
             return False
-        if self.has_admittable_kv_import:
+        if self.has_admittable_kv_import and not (
+            # Inline admission rides an overlapped step, which needs a pending forward; with
+            # none (e.g. an idle decode engine), the no-overlap step admits as before.
+            self._inline_kv_import_admission
+            and self.controller._async_sched_forward.is_valid
+        ):
             return False
         if not self.waiting_request_ids:
             return True
