@@ -309,6 +309,34 @@ def pack_routing(
     return out
 
 
+@triton.jit
+def _mask_packed_tail_kernel(packed_ptr, valid_ptr, numel, TOP_K: tl.constexpr, BLOCK: tl.constexpr):
+    """packed[valid_tokens:] = expert -1, probability 0, for the first `numel` elements."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = tl.load(valid_ptr).to(tl.int64)
+    tl.store(packed_ptr + offs, tl.full([BLOCK], -1 << 16, tl.int32),
+             mask=(offs < numel) & (offs >= valid * TOP_K))
+
+
+def mask_packed_tail(packed: torch.Tensor, valid_tokens: torch.Tensor, rows: int) -> None:
+    """Route rows [valid_tokens, rows) of a gathered packed routing buffer to expert -1, in place.
+
+    The TRT-LLM kernel runs on the first `rows` rows, a host-known bound that on CUDA-graphed
+    steps can exceed the device-side valid_tokens; rows past it still hold an earlier step's
+    routing, whose real expert ids would cost GEMM work (their output is discarded). valid_tokens
+    is a device int32[1]; `rows` is fixed per CUDA graph, so the launch is capture-safe.
+    """
+    assert packed.dtype == torch.int32 and packed.is_contiguous()
+    rows = min(rows, packed.shape[0])
+    numel = rows * packed.shape[1]
+    if numel == 0:
+        return
+    block = 1024
+    _mask_packed_tail_kernel[(triton.cdiv(numel, block),)](
+        packed, valid_tokens, numel, TOP_K=packed.shape[1], BLOCK=block
+    )
+
+
 def trtllm_routed_moe_forward(
     hidden_states: torch.Tensor,
     packed_routing: torch.Tensor,

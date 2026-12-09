@@ -56,7 +56,7 @@ from megatron.core.inference.communication.torch_symm_triton import (
 )
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
-from megatron.core.inference.moe.trtllm_bf16 import pack_routing
+from megatron.core.inference.moe.trtllm_bf16 import mask_packed_tail, pack_routing
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
@@ -524,9 +524,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
                 "ep_agv_pk", process_group=tp_ep_group, size_mb=_size_mb(agv_r_shape, torch.int32)
             ).maybe_get_tensor(agv_r_shape, dtype=torch.int32)
             named_buffers.append(("ep_agv_pk", cls._symm_agv_packed))
-            # Expert -1 in every row, once. No per-step fill is needed: the TRT-LLM kernel only
-            # reads [0, rows), and the EP consensus makes rows == valid_tokens every step, so
-            # it never sees a stale row; this covers anything read before the first gather.
+            # Expert -1 in every row, once, for anything read before the first gather. The TRT-LLM
+            # kernel reads [0, rows) with a host bound that on CUDA-graphed steps exceeds
+            # valid_tokens, so update_metadata also masks [valid_tokens, rows) every step.
             if cls._symm_agv_packed["tensor"] is not None:
                 cls._symm_agv_packed["tensor"].fill_(-1 << 16)
 
@@ -573,7 +573,6 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         host_rows = min(
             host_rows, cls._per_rank_worst_case_token_count * self.tp_size * self.ep_size
         )
-        # TRT-LLM BF16 gathers packed routing into its own buffer (no -1 fill; see allocate_buffers).
         if self.config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
             cls._symm_agv_routing["tensor"].fill_(-1)
         fused_metadata_update(
@@ -583,6 +582,14 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             step_metadata=cls._step_metadata,
             multicast_threshold=self._multicast_threshold(),
         )
+        # TRT-LLM BF16 gathers packed routing into its own buffer and runs on its first host_rows
+        # rows. On CUDA-graphed steps host_rows exceeds valid_tokens (each rank's graph size x EP,
+        # or the consensus' largest graph x EP), and rows past valid_tokens still hold an earlier
+        # step's routing: route them to expert -1 once per step. After the metadata update so
+        # valid_tokens is this step's; no peer writes these rows this step (every gather writes
+        # [0, valid_tokens)), so no fence is needed and the mask holds for every MoE layer.
+        if cls._symm_agv_packed is not None and cls._symm_agv_packed["tensor"] is not None:
+            mask_packed_tail(cls._symm_agv_packed["tensor"], cls._step_metadata[0:1], host_rows)
         InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = host_rows
 
     def __init__(
