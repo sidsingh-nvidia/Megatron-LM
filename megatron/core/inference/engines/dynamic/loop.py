@@ -258,6 +258,14 @@ class EngineLoopMixin:
                     None if run_async_overlap else self.schedule_waiting_requests
                 ),
             }
+            # Completed KV imports join the overlapped successor forward (see
+            # _inline_kv_import_admission) instead of forcing a no-overlap step.
+            if (
+                run_async_overlap
+                and self.has_admittable_kv_import
+                and self._inline_kv_import_admission
+            ):
+                controller_kwargs["admit_imports"] = self._admit_pending_kv_imports
         else:
             raise AssertionError(f"Unexpected async scheduling mode: {mode}")
 
