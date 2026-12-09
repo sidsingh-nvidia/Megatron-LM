@@ -2,6 +2,8 @@
 
 """Dynamic inference engine composed with the KV/state hand-off behavior."""
 
+import torch
+
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
@@ -70,7 +72,11 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
                 "disaggregated_params": request.disaggregated_params,
                 # Tokenization or prompt preparation may have changed the input.
                 # Keep the canonical tokens opaque to the coordinator.
-                "prompt_frame": msgpack.packb(request.prompt_tokens.tolist(), use_bin_type=True),
+                # Raw int64 bytes: decode rebuilds the tensor without a Python int per token.
+                "prompt_frame": msgpack.packb(
+                    request.prompt_tokens.to(device="cpu", dtype=torch.int64).numpy().tobytes(),
+                    use_bin_type=True,
+                ),
                 "offload_frame": msgpack.packb(request.offload_params, use_bin_type=True),
             }
         return super()._record_and_serialize_finished_request(request)
