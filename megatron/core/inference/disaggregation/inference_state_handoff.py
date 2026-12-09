@@ -898,7 +898,9 @@ class InferenceStateHandoffMixin:
         request_metadata = kv_meta.get("request_metadata")
         handoff = DeferredKvHandoff(
             request_id=request_id,
-            prompt=prompt,
+            # The CPU tensor built for hashing: admission hands it to add_request as is, so the
+            # imported request's prompt never becomes a GPU tensor (it is never prefilled here).
+            prompt=prompt_tensor,
             sampling_params=sampling_params,
             kv_meta=kv_meta,
             resume_tokens=resume_tokens,

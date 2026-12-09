@@ -61,7 +61,7 @@ class DeferredKvHandoff:
     """Decode handoff waiting for local cache capacity before transfer starts."""
 
     request_id: int
-    prompt: list
+    prompt: list | Any  # token IDs: a list or a CPU int64 tensor
     sampling_params: SamplingParams
     kv_meta: dict
     resume_tokens: List[int]
@@ -87,7 +87,7 @@ class PendingKvImport:
     """Decode request waiting for an asynchronous KV-cache import."""
 
     request_id: int
-    prompt: list
+    prompt: list | Any  # token IDs: a list or a CPU int64 tensor
     sampling_params: SamplingParams
     local_blocks: List[int]
     hashes: List[int]
