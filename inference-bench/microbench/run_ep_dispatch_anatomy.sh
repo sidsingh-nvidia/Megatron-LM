@@ -4,7 +4,7 @@
 # same matrix, so each python invocation is one collective program.
 #   RUNS: ';'-separated argument lists (default below); OUT_TAG: results file tag.
 # Output (rank 0): inference-bench/microbench/results/ep_anatomy_<tag>.{log,csv}
-cd /home/sidsingh/megatron-lm
+cd "$(dirname "$(readlink -f "$0")")/../.."  # repo root
 export RANK=${SLURM_PROCID} LOCAL_RANK=${SLURM_LOCALID} WORLD_SIZE=${SLURM_NTASKS}
 export MASTER_ADDR=127.0.0.1
 export TRITON_CACHE_DIR=/tmp/triton_cache_${RANK}

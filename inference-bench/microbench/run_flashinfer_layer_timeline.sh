@@ -1,6 +1,6 @@
 #!/bin/bash
 # flashinfer_layer_timeline.py on every GPU of a one-node job, inside the vLLM image. ARGS, OUT_TAG.
-cd /home/sidsingh/megatron-lm
+cd "$(dirname "$(readlink -f "$0")")/../.."  # repo root
 export RANK=${SLURM_PROCID} LOCAL_RANK=${SLURM_LOCALID} WORLD_SIZE=${SLURM_NTASKS}
 export MASTER_ADDR=127.0.0.1 MASTER_PORT=${MASTER_PORT:-29990}
 export FLASHINFER_WORKSPACE_BASE=/tmp/fi_ws_${RANK}
