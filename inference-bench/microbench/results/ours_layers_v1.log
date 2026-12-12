@@ -1,0 +1,56 @@
+instrumented backend=agv tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    17.31    18.26    18.52    18.55  us
+  pack_routing                                              1.00     0.75     1.00     1.00  us
+  gap pack end -> dispatch start                            1.50     1.25     1.50     1.50  us
+  dispatch data (start -> last program's stores issued)     1.50     1.25     1.50     1.25  us
+  dispatch end barrier (-> last program exits)              3.50     5.00     3.75     3.75  us
+  gap dispatch end -> combine start                         1.25     1.00     1.25     1.25  us
+  combine start barrier (-> passed)                         3.75     3.50     3.50     3.50  us
+  combine pull + reduce (-> last program exits)             2.25     2.25     2.50     2.25  us
+  gap combine end -> next pack start                        1.50     1.25     1.50     1.50  us
+  layer = next pack start - pack start                     16.25    16.25    16.25    16.25  us
+  sum of segments (closure check)                          16.25    16.25    16.50    16.00  us
+instrumented backend=agv tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    28.20    28.08    28.77    28.68  us
+  pack_routing                                              1.00     0.75     1.00     1.00  us
+  gap pack end -> dispatch start                            1.50     1.50     1.50     1.50  us
+  dispatch data (start -> last program's stores issued)     2.00     2.00     2.00     2.00  us
+  dispatch end barrier (-> last program exits)              8.00     8.25     8.00     8.00  us
+  gap dispatch end -> combine start                         1.75     1.75     1.50     1.50  us
+  combine start barrier (-> passed)                         3.75     3.75     3.75     3.75  us
+  combine pull + reduce (-> last program exits)             7.25     7.25     7.25     7.25  us
+  gap combine end -> next pack start                        1.50     1.75     1.75     1.50  us
+  layer = next pack start - pack start                     27.00    27.00    27.00    27.00  us
+  sum of segments (closure check)                          26.75    27.00    26.75    26.50  us
+PLAIN (uninstrumented) backend=agv tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    13.34    13.24    13.80    13.71  us
+PLAIN (uninstrumented) backend=agv tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    24.60    24.55    25.20    24.72  us
+instrumented backend=a2a tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    20.88    21.29    21.12    21.41  us
+  pack_routing                                              1.00     0.75     1.00     1.00  us
+  gap pack end -> dispatch start                            1.50     1.25     1.50     1.50  us
+  dispatch data (start -> last program's stores issued)     3.50     3.25     3.50     3.50  us
+  dispatch end barrier (-> last program exits)              3.50     5.00     3.75     3.75  us
+  gap dispatch end -> combine start                         1.50     1.00     1.50     1.50  us
+  combine start barrier (-> passed)                         3.75     3.75     3.75     3.50  us
+  combine pull + reduce (-> last program exits)             3.50     3.50     3.75     3.50  us
+  gap combine end -> next pack start                        1.50     1.25     1.25     1.50  us
+  layer = next pack start - pack start                     19.75    19.75    19.75    19.75  us
+  sum of segments (closure check)                          19.75    19.75    20.00    19.75  us
+instrumented backend=a2a tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    30.64    30.38    30.52    30.29  us
+  pack_routing                                              1.00     0.75     1.00     1.00  us
+  gap pack end -> dispatch start                            1.50     1.50     1.50     1.50  us
+  dispatch data (start -> last program's stores issued)     6.25     6.25     6.25     6.25  us
+  dispatch end barrier (-> last program exits)              3.75     4.25     4.25     3.50  us
+  gap dispatch end -> combine start                         1.75     2.00     2.00     1.50  us
+  combine start barrier (-> passed)                         3.75     4.00     4.00     3.50  us
+  combine pull + reduce (-> last program exits)             9.25     8.75     8.75    10.25  us
+  gap combine end -> next pack start                        1.75     1.75     1.75     1.75  us
+  layer = next pack start - pack start                     29.12    29.25    29.00    29.25  us
+  sum of segments (closure check)                          29.00    29.25    29.50    29.25  us
+PLAIN (uninstrumented) backend=a2a tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    16.48    16.47    16.83    16.92  us
+PLAIN (uninstrumented) backend=a2a tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                    25.40    24.96    25.74    25.56  us

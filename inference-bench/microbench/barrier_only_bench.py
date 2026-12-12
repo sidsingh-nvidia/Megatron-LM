@@ -176,10 +176,11 @@ def main():
         print(f"world_size={world}, SMs per GPU: {sms}  (barrier cost = barrier kernel - empty "
               f"kernel, us per launch; CUDA graph of {args.launches}, median of {args.repeats} "
               f"replays, max over ranks)")
-        print(f"{'blocks':>6s} {'per_block':>10s} {'end':>8s}   errors (per_block/end)")
+        print(f"{'blocks':>6s} {'per_block':>10s} {'end':>8s} {'empty':>8s}   errors (per_block/end)")
         for blocks, r in rows:
             print(f"{blocks:6d} {r['per_block'] - r['per_block_empty']:10.2f} "
-                  f"{r['end'] - r['end_empty']:8.2f}   {r['per_block_err']}/{r['end_err']}")
+                  f"{r['end'] - r['end_empty']:8.2f} {r['end_empty']:8.2f}   "
+                  f"{r['per_block_err']}/{r['end_err']}")
     dist.destroy_process_group()
 
 
