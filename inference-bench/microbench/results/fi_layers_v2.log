@@ -1,0 +1,176 @@
+instrumented backend=flashinfer tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  26.59    26.04    26.60    27.04  us
+  prepare-dispatch kernel                                 1.00     1.00     1.00     1.00  us
+  gap -> dispatch past PDL wait                           0.75     1.00     1.00     1.00  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.25     1.25     1.25     1.25  us
+  dispatch end barrier (counts, flags, wait)              4.25     4.25     5.00     3.75  us
+  sanitize (after dispatch end)                           4.00     2.75     2.75     1.75  us
+  prepare-combine copy (after sanitize)                   2.00     2.00     2.00     2.00  us
+  combine start barrier (incl. launch)                    3.00     3.00     3.00     3.50  us
+  combine pull + reduce                                   7.25     8.25     7.25     9.00  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.75     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      3.00     1.75     2.00     0.75  us
+  (combine PDL pass - prepare-combine end)                0.75     0.75     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       25.25    25.25    25.25    25.25  us
+  [dispatch CTAs]                                         8.00     8.00     8.00     8.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                          8.00     8.00     8.00     8.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                 32.00    32.00    32.00    32.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        25.25    25.25    25.00    25.00  us
+instrumented backend=flashinfer tokens/rank=64 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  27.11    26.91    27.08    27.67  us
+  prepare-dispatch kernel                                 1.00     1.00     1.00     1.00  us
+  gap -> dispatch past PDL wait                           1.00     1.00     1.00     1.00  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.25     1.25     1.25     1.25  us
+  dispatch end barrier (counts, flags, wait)              4.50     5.25     4.75     5.00  us
+  sanitize (after dispatch end)                           1.75     1.50     1.75     1.75  us
+  prepare-combine copy (after sanitize)                   2.25     2.25     2.38     2.50  us
+  combine start barrier (incl. launch)                    3.00     3.00     2.75     2.88  us
+  combine pull + reduce                                   9.25     8.75     9.00     8.75  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.50     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.00     0.75     0.75     0.75  us
+  (combine PDL pass - prepare-combine end)                0.75     0.75     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       25.75    25.75    25.75    25.75  us
+  [dispatch CTAs]                                        64.00    64.00    64.00    64.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                         64.00    64.00    64.00    64.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                256.00   256.00   256.00   256.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        25.75    25.50    25.62    25.88  us
+instrumented backend=flashinfer tokens/rank=128 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  28.62    29.21    28.70    28.56  us
+  prepare-dispatch kernel                                 1.00     1.00     1.00     1.00  us
+  gap -> dispatch past PDL wait                           1.00     1.00     1.00     1.00  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.50     1.50     1.75     2.00  us
+  dispatch end barrier (counts, flags, wait)              4.75     4.75     4.50     4.50  us
+  sanitize (after dispatch end)                           1.75     1.50     1.50     1.50  us
+  prepare-combine copy (after sanitize)                   2.75     2.75     2.75     2.75  us
+  combine start barrier (incl. launch)                    3.00     3.00     3.00     3.00  us
+  combine pull + reduce                                   9.75     9.75     9.75     9.75  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.75     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.00     0.75     0.75     0.75  us
+  (combine PDL pass - prepare-combine end)                0.75     0.75     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       27.25    27.25    27.25    27.25  us
+  [dispatch CTAs]                                       128.00   128.00   128.00   128.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                        128.00   128.00   128.00   128.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                512.00   512.00   512.00   512.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        27.25    27.00    27.00    27.25  us
+instrumented backend=flashinfer tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  40.87    40.67    40.73    41.62  us
+  prepare-dispatch kernel                                 1.00     1.00     1.00     1.00  us
+  gap -> dispatch past PDL wait                           1.00     1.00     1.00     1.00  us
+  dispatch slot atomics (-> all CTAs)                     1.25     1.25     1.25     1.25  us
+  dispatch data issue (-> all CTAs)                       4.75     4.75     4.75     4.75  us
+  dispatch end barrier (counts, flags, wait)              4.25     4.00     4.25     4.00  us
+  sanitize (after dispatch end)                           2.00     1.50     1.75     1.75  us
+  prepare-combine copy (after sanitize)                   3.00     3.00     3.00     3.00  us
+  combine start barrier (incl. launch)                   12.75    13.25    13.00    13.25  us
+  combine pull + reduce                                   8.25     8.50     8.25     8.50  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.75     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.00     0.75     0.75     0.75  us
+  (combine PDL pass - prepare-combine end)               11.75    12.00    11.75    12.00  us
+  layer = next prepare-dispatch - prepare-dispatch       39.00    39.00    39.00    39.00  us
+  [dispatch CTAs]                                       256.00   256.00   256.00   256.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                        256.00   256.00   256.00   256.00  us
+  [combine CTAs starting after a CTA exited]            104.00   104.00   104.00   104.00  us
+  [prepare-combine CTAs]                               1024.00  1024.00  1024.00  1024.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        39.00    39.00    39.00    39.25  us
+instrumented backend=flashinfer tokens/rank=8 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  26.23    25.51    26.32    24.94  us
+  prepare-dispatch kernel                                 0.50     1.00     0.50     0.50  us
+  gap -> dispatch past PDL wait                           0.75     1.00     0.75     0.75  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.25     1.25     1.25     1.25  us
+  dispatch end barrier (counts, flags, wait)              3.50     3.50     3.75     3.75  us
+  sanitize (after dispatch end)                           4.75     1.75     4.25     3.00  us
+  prepare-combine copy (after sanitize)                   2.00     2.00     2.00     2.00  us
+  combine start barrier (incl. launch)                    2.50     3.00     3.00     3.00  us
+  combine pull + reduce                                   6.50     8.50     6.50     8.00  us
+  gap -> next prepare-dispatch past PDL wait              0.50     0.50     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      4.00     0.75     3.50     2.00  us
+  (combine PDL pass - prepare-combine end)                0.75     1.00     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       23.75    23.75    23.75    23.75  us
+  [dispatch CTAs]                                         8.00     8.00     8.00     8.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                          8.00     8.00     8.00     8.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                 32.00    32.00    32.00    32.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        23.25    23.50    23.75    24.00  us
+instrumented backend=flashinfer tokens/rank=64 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  27.32    27.17    27.86    27.31  us
+  prepare-dispatch kernel                                 0.50     1.00     0.50     0.50  us
+  gap -> dispatch past PDL wait                           0.75     1.00     0.75     0.75  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.25     1.25     1.25     1.25  us
+  dispatch end barrier (counts, flags, wait)              4.50     4.75     4.75     5.00  us
+  sanitize (after dispatch end)                           1.75     1.75     1.50     1.50  us
+  prepare-combine copy (after sanitize)                   2.25     2.50     2.25     2.25  us
+  combine start barrier (incl. launch)                    3.00     2.75     3.00     3.25  us
+  combine pull + reduce                                   9.25     8.75     9.00     9.00  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.50     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.00     0.75     0.75     0.75  us
+  (combine PDL pass - prepare-combine end)                0.75     1.00     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       25.50    25.50    25.50    25.50  us
+  [dispatch CTAs]                                        64.00    64.00    64.00    64.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                         64.00    64.00    64.00    64.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                256.00   256.00   256.00   256.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        25.00    25.25    24.75    25.25  us
+instrumented backend=flashinfer tokens/rank=128 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  28.45    29.57    29.28    28.95  us
+  prepare-dispatch kernel                                 0.50     1.00     0.50     0.50  us
+  gap -> dispatch past PDL wait                           0.75     1.00     0.75     0.75  us
+  dispatch slot atomics (-> all CTAs)                     1.00     1.00     1.00     1.00  us
+  dispatch data issue (-> all CTAs)                       1.75     1.75     1.50     1.50  us
+  dispatch end barrier (counts, flags, wait)              4.50     4.25     5.25     5.00  us
+  sanitize (after dispatch end)                           2.00     1.50     1.75     1.75  us
+  prepare-combine copy (after sanitize)                   2.50     2.75     2.50     2.50  us
+  combine start barrier (incl. launch)                    3.25     3.25     3.00     3.00  us
+  combine pull + reduce                                   9.50     9.75     9.75     9.50  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.75     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.25     0.75     1.00     1.00  us
+  (combine PDL pass - prepare-combine end)                0.75     1.00     0.75     0.75  us
+  layer = next prepare-dispatch - prepare-dispatch       27.00    27.00    27.00    27.00  us
+  [dispatch CTAs]                                       128.00   128.00   128.00   128.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                        128.00   128.00   128.00   128.00  us
+  [combine CTAs starting after a CTA exited]              0.00     0.00     0.00     0.00  us
+  [prepare-combine CTAs]                                512.00   512.00   512.00   512.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        26.50    27.00    26.75    26.25  us
+instrumented backend=flashinfer tokens/rank=256 layers=16: median over 30 replays x 14 inner layers; per rank r0..r3
+  graph replay / layers                                  41.04    40.70    41.47    41.25  us
+  prepare-dispatch kernel                                 0.50     1.00     0.50     0.50  us
+  gap -> dispatch past PDL wait                           0.75     1.00     0.75     0.75  us
+  dispatch slot atomics (-> all CTAs)                     1.25     1.25     1.25     1.25  us
+  dispatch data issue (-> all CTAs)                       4.75     4.75     4.50     4.50  us
+  dispatch end barrier (counts, flags, wait)              4.00     3.25     4.50     4.25  us
+  sanitize (after dispatch end)                           2.50     1.50     2.00     2.00  us
+  prepare-combine copy (after sanitize)                   3.25     3.00     3.25     3.25  us
+  combine start barrier (incl. launch)                   12.75    14.00    13.00    13.00  us
+  combine pull + reduce                                   8.00     8.50     8.25     8.50  us
+  gap -> next prepare-dispatch past PDL wait              0.75     0.75     0.75     0.75  us
+  (sanitize PDL pass - dispatch end)                      1.75     0.50     1.25     1.25  us
+  (combine PDL pass - prepare-combine end)               11.25    12.50    11.75    11.75  us
+  layer = next prepare-dispatch - prepare-dispatch       39.00    38.75    39.00    39.00  us
+  [dispatch CTAs]                                       256.00   256.00   256.00   256.00  us
+  [dispatch CTAs starting after a CTA exited]             0.00     0.00     0.00     0.00  us
+  [combine CTAs]                                        256.00   256.00   256.00   256.00  us
+  [combine CTAs starting after a CTA exited]            104.00   104.00   104.00   104.00  us
+  [prepare-combine CTAs]                               1024.00  1024.00  1024.00  1024.00  us
+  [prepare-combine CTAs starting after a CTA exited]      0.00     0.00     0.00     0.00  us
+  sum of segments (closure check)                        38.50    39.00    38.75    38.75  us
