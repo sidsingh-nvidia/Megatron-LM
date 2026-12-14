@@ -88,6 +88,16 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         "aggregated server) runs --inference-grouped-gemm-backend.",
     )
     group.add_argument(
+        "--inference-prefill-moe-hybrid-rule",
+        type=str,
+        default=None,
+        choices=["global", "global_imbalance", "local"],
+        help="--inference-moe-hybrid-rule of a PD prefill pool (with the nvl_hybrid dispatcher); "
+        "the decode pool (and an aggregated server) runs --inference-moe-hybrid-rule. Prefill "
+        "steps are often lopsided (one engine prefills, the others idle), where 'local' lets the "
+        "heavy sender multicast while the others unicast.",
+    )
+    group.add_argument(
         "--inference-prefill-max-requests",
         type=int,
         default=None,
@@ -117,6 +127,8 @@ def _build_model_and_inference_config(args):
             # routed MoE, which is ~2.7x the vLLM kernel's throughput at a full prefill step's
             # gathered rows); --inference-grouped-gemm-backend serves the decode pool.
             args.inference_grouped_gemm_backend = args.inference_prefill_grouped_gemm_backend
+            if args.inference_prefill_moe_hybrid_rule is not None:
+                args.inference_moe_hybrid_rule = args.inference_prefill_moe_hybrid_rule
         model = get_model_for_inference(
             pg_collection=local_shard.pg_collection,
             checkpoint_group=local_shard.process_group,

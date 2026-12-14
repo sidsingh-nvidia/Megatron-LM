@@ -40,6 +40,10 @@
 #   MAMBA_PREFIX_GB    Mamba prefix-cache buffer per GPU, with PREFIX_CACHING=1
 #                      (default: 50; ultrav3: 25)
 #   DISPATCHER         MoE EP dispatcher: nccl | nvls | nvl_a2a | nvl_hybrid | deepep (default: nvls)
+#   HYBRID_RULE        nvl_hybrid mode rule: global | global_imbalance | local      (default: global)
+#   HYBRID_THRESHOLD   nvl_hybrid dispatch threshold, EP-wide tokens per step      (default: 1024)
+#   HYBRID_COMBINE_THRESHOLD  nvl_hybrid combine threshold      (default: HYBRID_THRESHOLD)
+#   PREFILL_HYBRID_RULE  with PD=1: the prefill pool's nvl_hybrid rule      (default: HYBRID_RULE)
 #   COMBINE_PRECISION  MoE combine precision: fp32 | bf16 (bf16 for nvl_a2a, nvl_hybrid, deepep) (default: fp32)
 #   GEMM_BACKEND       routed-expert grouped GEMM: vllm | flashinfer | torch | trtllm_bf16_routed
 #                      (default: vllm)
@@ -273,6 +277,8 @@ ARGS=(
     # Parallelism (SHARD_ARGS) and MoE dispatch.
     "${SHARD_ARGS[@]}"
     --inference-moe-token-dispatcher-type "${DISPATCHER:-nvls}"
+    --inference-moe-hybrid-rule "${HYBRID_RULE:-global}"
+    --inference-moe-hybrid-threshold "${HYBRID_THRESHOLD:-1024}"
     --inference-moe-combine-precision "${COMBINE_PRECISION:-fp32}"
     --moe-token-dispatcher-type alltoall
     --moe-grouped-gemm
@@ -362,6 +368,10 @@ ARGS+=(--inference-dynamic-batching-buffer-size-gb "${BUFFER_GB:-${DEFAULT_BUFFE
     ARGS+=(--inference-prefill-grouped-gemm-backend "${PREFILL_GEMM_BACKEND:-trtllm_bf16_routed}")
 [ "${PD:-0}" == "1" ] && [ -n "${PREFILL_MAX_REQUESTS:-}" ] && \
     ARGS+=(--inference-prefill-max-requests "${PREFILL_MAX_REQUESTS}")
+[ -n "${HYBRID_COMBINE_THRESHOLD:-}" ] && \
+    ARGS+=(--inference-moe-hybrid-combine-threshold "${HYBRID_COMBINE_THRESHOLD}")
+[ "${PD:-0}" == "1" ] && [ -n "${PREFILL_HYBRID_RULE:-}" ] && \
+    ARGS+=(--inference-prefill-moe-hybrid-rule "${PREFILL_HYBRID_RULE}")
 [ "${ASYNC:-1}" == "1" ] && ARGS+=(--inference-dynamic-batching-async-sched-mode async)
 [ "${PREFIX_CACHING:-1}" == "1" ] && ARGS+=(
     --inference-dynamic-batching-prefix-caching
@@ -413,7 +423,7 @@ SLURM_JOB_ID=${SLURM_JOB_ID}
 IMAGE=${INFERENCE_BENCH_SERVE_IMAGE:-}
 TOKENIZER=${TOKENIZER}
 MODEL=${MODEL:-nanov3p5} NODES=${POOL_NODES} TP=${TP} EP=${EP} ETP=${ETP} BUFFER_GB=${BUFFER_GB:-${DEFAULT_BUFFER_GB:-50}} MAMBA_PREFIX_GB=${MAMBA_PREFIX_GB:-${DEFAULT_MAMBA_PREFIX_GB:-50}} MAMBA_RATIO=${MAMBA_RATIO:-0.1}
-DISPATCHER=${DISPATCHER:-nvls} COMBINE_PRECISION=${COMBINE_PRECISION:-fp32} GEMM_BACKEND=${GEMM_BACKEND:-vllm}
+DISPATCHER=${DISPATCHER:-nvls} HYBRID_RULE=${HYBRID_RULE:-global} PREFILL_HYBRID_RULE=${PREFILL_HYBRID_RULE:-} HYBRID_THRESHOLD=${HYBRID_THRESHOLD:-1024} HYBRID_COMBINE_THRESHOLD=${HYBRID_COMBINE_THRESHOLD:-} COMBINE_PRECISION=${COMBINE_PRECISION:-fp32} GEMM_BACKEND=${GEMM_BACKEND:-vllm}
 ASYNC=${ASYNC:-1} PREFIX_CACHING=${PREFIX_CACHING:-1} SAMPLING=${SAMPLING:-flashinfer} EVAL_MODE=${EVAL_MODE:-1} PROMPT_LOGPROBS=${PROMPT_LOGPROBS:-0} PROFILE=${PROFILE:-0} LOG_INTERVAL=${LOG_INTERVAL:-1000} MAX_TOKENS=${MAX_TOKENS:-8192} CUDA_GRAPH_ALL_PREFILLS=${CUDA_GRAPH_ALL_PREFILLS:-1} CUDA_GRAPH_MAX_TOKENS=${CUDA_GRAPH_MAX_TOKENS:-2048} FP8_RECIPE=${FP8_RECIPE:-} SHARED_EXPERT_OVERLAP=${SHARED_EXPERT_OVERLAP:-1}
 PD=${PD:-0} PREFILL_NODES=${PREFILL_NODES:-} PREFILL_GPUS=${PREFILL_GPUS:-0} PREFILL_BUFFER_GB=${PREFILL_BUFFER_GB:-} PREFILL_GEMM_BACKEND=${PREFILL_GEMM_BACKEND:-trtllm_bf16_routed} PREFILL_MAX_REQUESTS=${PREFILL_MAX_REQUESTS:-} SHARDS=${SHARDS:-} GPUS=${POOL_GPUS}
 BENCH=${BENCH:-} BENCH_DATASET=${BENCH_DATASET:-gsm8k} BENCH_MIN_ISL=${BENCH_MIN_ISL:-0} BENCH_ISL=${BENCH_ISL:-0} BENCH_EXACT_ISLS=${BENCH_EXACT_ISLS:-}
