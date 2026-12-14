@@ -67,10 +67,13 @@ from megatron.core.inference.communication.torch_symm_triton.utils import sync_t
 #    also multicasts once the heaviest rank's unicast fan-out u * ep_max_tokens dominates.
 #  * Local term (a per-port bandwidth model): q = dest_prob = P(a given rank holds one of a
 #    token's experts), u = (EP - 1) * q = a token's expected remote destinations, n_s = this
-#    rank's count, S_s = n_s + the counts of every heavier rank (ties: lower rank first). Rank s
-#    multicasts while its unicast egress u * n_s exceeds the ingress every GPU would see with s
-#    and all heavier ranks multicasting, q * N + (1 - q) * S_s: the heaviest senders multicast,
-#    the rest unicast. The flags then differ across ranks, which is correct because routing is
+#    rank's count, S_s = the counts of every rank holding at least n_s tokens (this rank and
+#    every rank tied with it included). Rank s multicasts while its unicast egress u * n_s
+#    exceeds the ingress every GPU would see with all those ranks multicasting,
+#    q * N + (1 - q) * S_s: the heaviest senders multicast, the rest unicast. Ranks with equal
+#    counts (an engine's sequence-parallel ranks) decide alike: splitting such a group leaves
+#    its unicast members as the step's slowest senders (measured: EP32, two 8-rank engines
+#    prefilling, a 15 / 1 split is 1.2x slower than either pure mode). The flags then differ across ranks, which is correct because routing is
 #    multicast in both modes and the expert writes a zero row for every token it does not serve.
 MODE_PARAMS_LEN = 6
 EP_MAX_WEIGHT_SCALE = 256  # Q8 fixed point
@@ -118,9 +121,9 @@ def hybrid_mode_flags(mode_params: list, counts: list, rank: int) -> tuple:
     ws, ps = EP_MAX_WEIGHT_SCALE, DEST_PROB_SCALE
     local_multicast = False
     if local_rule:
-        heavier = sum(c for r, c in enumerate(counts) if c > mine or (c == mine and r < rank))
+        at_least_mine = sum(c for c in counts if c >= mine)
         local_multicast = (len(counts) - 1) * dest_prob * mine > (
-            dest_prob * total + (ps - dest_prob) * (mine + heavier)
+            dest_prob * total + (ps - dest_prob) * at_least_mine
         )
     return (
         int(total * ws - d_weight * ep_max <= d_threshold * ws or local_multicast),
@@ -196,11 +199,11 @@ def _fused_metadata_kernel(
         dest_prob = tl.load(mode_params_ptr + 5).to(tl.int64)
         vals64 = vals.to(tl.int64)
         mine = tl.sum(tl.where(offsets == RANK, vals64, tl.zeros_like(vals64)))
-        heavier = (vals64 > mine) | ((vals64 == mine) & (offsets < RANK))
-        mine_and_heavier = mine + tl.sum(tl.where(heavier, vals64, tl.zeros_like(vals64)))
+        # Every rank with at least this rank's count, ties included: a tie group decides alike.
+        at_least_mine = tl.sum(tl.where(vals64 >= mine, vals64, tl.zeros_like(vals64)))
         local_multicast = local_rule & (
             (WORLD_SIZE - 1) * dest_prob * mine
-            > dest_prob * total64 + (DEST_PROB_SCALE - dest_prob) * mine_and_heavier
+            > dest_prob * total64 + (DEST_PROB_SCALE - dest_prob) * at_least_mine
         )
         for i in tl.static_range(2):  # 0: dispatch, 1: combine
             threshold = tl.load(mode_params_ptr + 2 * i).to(tl.int64)

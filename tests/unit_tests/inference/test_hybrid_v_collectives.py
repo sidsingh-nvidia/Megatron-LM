@@ -211,6 +211,14 @@ class TestHybridV:
         assert flags == ([1, 1] if rank == 0 else [0, 0])
         flags = self._metadata(bufs, 512, device, params).tolist()[3:5]
         assert flags == [0, 0]
+        # Equal counts decide alike (an engine's sequence-parallel ranks): with half the ranks
+        # tied at the heavy count, every heavy rank gets the same flags.
+        tied = [4096 if r < ep_size // 2 else 1 for r in range(ep_size)]
+        flags = self._metadata(bufs, tied[rank], device, params).tolist()[3:5]
+        gathered = [None] * ep_size
+        torch.distributed.all_gather_object(gathered, (tied[rank], tuple(flags)), group=ep_group)
+        heavy_flags = {f for c, f in gathered if c == 4096}
+        assert len(heavy_flags) == 1, gathered
         torch.distributed.barrier(ep_group)
 
     def _step(self, bufs, ep_group, flags, packed, graph, seed):
