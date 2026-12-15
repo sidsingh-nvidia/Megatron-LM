@@ -87,35 +87,144 @@ class TestHybridV:
         )
         return local_tokens, offset, valid, full
 
-    def _metadata(self, bufs, local_tokens, device, threshold=None):
-        from megatron.core.inference.moe.metadata import fused_metadata_update
+    def _metadata(self, bufs, local_tokens, device, mode_params=None):
+        from megatron.core.inference.moe.metadata import (
+            HYBRID_STEP_METADATA_LEN,
+            fused_metadata_update,
+        )
 
-        step_metadata = torch.zeros(4, dtype=torch.int32, device=device)
+        step_metadata = torch.zeros(HYBRID_STEP_METADATA_LEN, dtype=torch.int32, device=device)
         fused_metadata_update(
             local_tokens=local_tokens,
             local_buf=bufs["meta"]["tensor"],
             symm_mem_hdl=bufs["meta"]["handle"],
             step_metadata=step_metadata,
-            multicast_threshold=threshold,
+            mode_params=(
+                None
+                if mode_params is None
+                else torch.tensor(mode_params, dtype=torch.int32, device=device)
+            ),
         )
         return step_metadata
 
-    def test_metadata_flag(self):
-        """step_metadata[3] = valid_tokens <= threshold, on every rank."""
+    def test_metadata_flags_global(self):
+        """'global': step_metadata[3] / [4] = valid_tokens <= dispatch / combine threshold."""
+        from megatron.core.inference.moe.metadata import hybrid_mode_params
+
         ep_group, bufs = self._require_buffers()
         ep_size = torch.distributed.get_world_size(ep_group)
         rank = torch.distributed.get_rank(ep_group)
         device = torch.device("cuda", torch.cuda.current_device())
         local_tokens, _, valid, _ = self._batch(ep_size, rank, device, seed=1)
-        for threshold, expected in ((valid, 1), (valid - 1, 0), (-1, 0)):
-            step_metadata = self._metadata(bufs, local_tokens, device, threshold)
+        for d_threshold, c_threshold, expected in (
+            (valid, valid, [1, 1]),
+            (valid - 1, valid, [0, 1]),
+            (valid, valid - 1, [1, 0]),
+            (-1, -1, [0, 0]),
+        ):
+            params = hybrid_mode_params(d_threshold, c_threshold)
+            step_metadata = self._metadata(bufs, local_tokens, device, params)
             assert step_metadata.tolist()[0] == valid
-            assert int(step_metadata[3]) == expected
+            assert step_metadata.tolist()[3:5] == expected
+        torch.distributed.barrier(ep_group)
+
+    @staticmethod
+    def _count_vectors(ep_size):
+        """Balanced, lopsided, all-on-one-rank, ties and empty-rank token counts."""
+        return [
+            [64] * ep_size,
+            [512] + [64] * (ep_size - 1),
+            [2048] + [0] * (ep_size - 1),
+            [8 * (r + 1) for r in range(ep_size)],
+            [300, 300] + [10] * (ep_size - 2),
+            [0] * (ep_size - 1) + [1000],
+            [1] * ep_size,
+            [4096 // (r + 1) for r in range(ep_size)],
+        ]
+
+    def test_metadata_flags_match_reference(self):
+        """Every rank's flags equal the host reference (hybrid_mode_flags) for random mode
+        parameters, including the 'local' and 'global_imbalance' rules, on balanced and
+        lopsided count vectors."""
+        import random
+
+        from megatron.core.inference.moe.metadata import (
+            destination_probability,
+            hybrid_mode_flags,
+            hybrid_mode_params,
+        )
+
+        ep_group, bufs = self._require_buffers()
+        ep_size = torch.distributed.get_world_size(ep_group)
+        rank = torch.distributed.get_rank(ep_group)
+        device = torch.device("cuda", torch.cuda.current_device())
+        rng = random.Random(7)  # identical on every rank
+        q = destination_probability(512, 22, ep_size)
+        u = (ep_size - 1) * q
+        param_sets = [
+            hybrid_mode_params(1024, 1024),
+            hybrid_mode_params(1024, 1024, local_rule=True, dest_prob=q),
+            hybrid_mode_params(
+                int(1024 * (1 - u / ep_size)), int(2048 * (1 - u / ep_size)), u, u, False, q
+            ),
+            hybrid_mode_params(-1, -1, local_rule=True, dest_prob=q),
+        ]
+        for _ in range(12):
+            param_sets.append(
+                hybrid_mode_params(
+                    rng.randint(-1, 4096),
+                    rng.randint(-1, 4096),
+                    rng.choice([0.0, rng.uniform(0, ep_size)]),
+                    rng.choice([0.0, rng.uniform(0, ep_size)]),
+                    rng.random() < 0.6,
+                    rng.random(),
+                )
+            )
+        checked = 0
+        for counts in self._count_vectors(ep_size):
+            for params in param_sets:
+                step_metadata = self._metadata(bufs, counts[rank], device, params)
+                got = tuple(step_metadata.tolist()[3:5])
+                assert step_metadata.tolist()[0] == sum(counts)
+                assert step_metadata.tolist()[2] == max(counts)
+                assert got == hybrid_mode_flags(params, counts, rank), (counts, params, got)
+                checked += 1
+        assert checked == len(self._count_vectors(ep_size)) * len(param_sets)
+        torch.distributed.barrier(ep_group)
+
+    def test_local_rule_lopsided(self):
+        """'local' on an all-on-one-rank step: the heavy sender multicasts, the idle ranks do
+        not; balanced steps above the threshold unicast everywhere, as 'global' does."""
+        from megatron.core.inference.moe.metadata import (
+            destination_probability,
+            hybrid_mode_params,
+        )
+
+        ep_group, bufs = self._require_buffers()
+        ep_size = torch.distributed.get_world_size(ep_group)
+        rank = torch.distributed.get_rank(ep_group)
+        device = torch.device("cuda", torch.cuda.current_device())
+        q = destination_probability(512, 22, ep_size)
+        params = hybrid_mode_params(16, 16, local_rule=True, dest_prob=q)
+        lopsided = [4096] + [0] * (ep_size - 1)
+        flags = self._metadata(bufs, lopsided[rank], device, params).tolist()[3:5]
+        assert flags == ([1, 1] if rank == 0 else [0, 0])
+        flags = self._metadata(bufs, 512, device, params).tolist()[3:5]
+        assert flags == [0, 0]
+        # Equal counts decide alike (an engine's sequence-parallel ranks): with half the ranks
+        # tied at the heavy count, every heavy rank gets the same flags.
+        tied = [4096 if r < ep_size // 2 else 1 for r in range(ep_size)]
+        flags = self._metadata(bufs, tied[rank], device, params).tolist()[3:5]
+        gathered = [None] * ep_size
+        torch.distributed.all_gather_object(gathered, (tied[rank], tuple(flags)), group=ep_group)
+        heavy_flags = {f for c, f in gathered if c == 4096}
+        assert len(heavy_flags) == 1, gathered
         torch.distributed.barrier(ep_group)
 
     def _step(self, bufs, ep_group, flags, packed, graph, seed):
-        """One dispatch + combine. flags: per-replay list of this rank's multicast flag (0/1);
-        with graph, both kernels are captured once and replayed once per flag."""
+        """One dispatch + combine. flags: per-replay list of this rank's flags, an int (dispatch
+        and combine alike) or a (dispatch_multicast, combine_reduce) pair; with graph, both
+        kernels are captured once and replayed once per entry."""
         from megatron.core.inference.communication.torch_symm_triton import (
             hybrid_combine_v,
             hybrid_dispatch_v,
@@ -135,6 +244,7 @@ class TestHybridV:
 
         step_metadata = self._metadata(bufs, local_tokens, device)
         multicast = step_metadata[3:4]
+        combine_reduce = step_metadata[4:5]
         recv_hidden = bufs["hidden"]["tensor"].view(global_max, _HIDDEN)
         partial = bufs["partial"]["tensor"].view(global_max, _HIDDEN)
         output = torch.empty(local_tokens, _HIDDEN, dtype=torch.bfloat16, device=device)
@@ -164,7 +274,7 @@ class TestHybridV:
                 output, bufs["partial"]["tensor"], bufs["partial"]["handle"],
                 in_packed if packed else in_routing,
                 rank_token_offset=step_metadata[1:2], ep_max_tokens=step_metadata[2:3],
-                multicast=multicast, per_rank_max_tokens=_PER_RANK_MAX_TOKENS,
+                multicast=combine_reduce, per_rank_max_tokens=_PER_RANK_MAX_TOKENS,
                 num_local_experts=_NUM_LOCAL_EXPERTS,
             )
 
@@ -185,9 +295,11 @@ class TestHybridV:
         num_dest = _num_dest_ranks(in_routing, ep_size).view(local_tokens, 1)
         expected = (num_dest * full["partial"][rows].float()).to(torch.bfloat16)
         for flag in flags:
+            d_flag, c_flag = flag if isinstance(flag, tuple) else (flag, flag)
             # NaN sentinels: in unicast mode, holes must stay untouched.
             recv_hidden[:valid] = float("nan")
-            multicast.fill_(flag)
+            multicast.fill_(d_flag)
+            combine_reduce.fill_(c_flag)
             torch.cuda.synchronize()
             torch.distributed.barrier(ep_group)
             cuda_graph.replay() if graph else run()
@@ -205,9 +317,9 @@ class TestHybridV:
             # Rows routed here arrive in every mode. A row with no expert here is written only
             # when its sender multicast.
             assert torch.equal(recv_hidden[:valid][local], full["hidden"][local])
-            if not any(self._all_flags(flag, ep_group)):
+            if not any(self._all_flags(d_flag, ep_group)):
                 assert bool(torch.isnan(recv_hidden[:valid][~local].float()).all())
-            if flag:
+            if c_flag:
                 # multimem.ld_reduce accumulates in fp32 but may round 1 bf16 ulp differently.
                 torch.testing.assert_close(output, expected, atol=0, rtol=2**-7)
             else:
@@ -222,16 +334,38 @@ class TestHybridV:
         return flags
 
     @pytest.mark.parametrize("packed", [False, True])
-    @pytest.mark.parametrize("mode", ["unicast", "multicast", "mixed"])
+    @pytest.mark.parametrize(
+        "mode", ["unicast", "multicast", "mixed", "split", "local_heavy", "dispatch_only"]
+    )
     def test_dispatch_and_combine(self, mode, packed):
-        """Forced modes; 'mixed' multicasts on rank 0 only (modes need no agreement)."""
+        """Forced modes; modes need no agreement across ranks or between the two kernels.
+        'mixed': rank 0 multicasts and reduces in the switch, the others unicast and pull.
+        'split': rank 0 multicasts its dispatch, rank 1 reduces its combine in the switch.
+        'local_heavy': the first half of the ranks (the 'local' rule's heavy senders) multicast
+        and reduce. 'dispatch_only': every rank multicasts its dispatch and pulls."""
         ep_group, bufs = self._require_buffers()
         rank = torch.distributed.get_rank(ep_group)
-        flag = {"unicast": 0, "multicast": 1, "mixed": int(rank == 0)}[mode]
+        ep_size = torch.distributed.get_world_size(ep_group)
+        flag = {
+            "unicast": (0, 0),
+            "multicast": (1, 1),
+            "mixed": (int(rank == 0), int(rank == 0)),
+            "split": (int(rank == 0), int(rank == 1)),
+            "local_heavy": (int(rank < ep_size // 2), int(rank < ep_size // 2)),
+            "dispatch_only": (1, 0),
+        }[mode]
         self._step(bufs, ep_group, [flag], packed=packed, graph=False, seed=11)
 
     @pytest.mark.parametrize("packed", [False, True])
     def test_switch_inside_cuda_graph(self, packed):
         """One captured graph runs both modes: the flag is read on device at every replay."""
         ep_group, bufs = self._require_buffers()
-        self._step(bufs, ep_group, [0, 1, 0, 1], packed=packed, graph=True, seed=23)
+        rank = torch.distributed.get_rank(ep_group)
+        self._step(
+            bufs,
+            ep_group,
+            [0, 1, (int(rank == 0), int(rank == 1)), (1, 0), (0, 1), 0],
+            packed=packed,
+            graph=True,
+            seed=23,
+        )

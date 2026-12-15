@@ -1,0 +1,35 @@
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=lopsided heavy_ranks=8 rho=2.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=  128 counts[max=128, sum=1048]: global   39.19 | local   26.38 | multicast   26.29 | unicast   39.43 | local/global 0.673 | ranks multicasting dispatch: global 0, local 8
+  tokens=  512 counts[max=512, sum=4120]: global  111.10 | local   63.15 | multicast   62.81 | unicast  111.18 | local/global 0.568 | ranks multicasting dispatch: global 0, local 8
+  tokens= 1024 counts[max=1024, sum=8216]: global  206.56 | local  112.77 | multicast  112.53 | unicast  206.37 | local/global 0.546 | ranks multicasting dispatch: global 0, local 8
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=lopsided heavy_ranks=16 rho=2.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=  128 counts[max=128, sum=2064]: global   40.28 | local   40.12 | multicast   37.43 | unicast   40.25 | local/global 0.996 | ranks multicasting dispatch: global 0, local 0
+  tokens=  512 counts[max=512, sum=8208]: global  112.86 | local  112.92 | multicast  109.62 | unicast  112.66 | local/global 1.000 | ranks multicasting dispatch: global 0, local 0
+  tokens= 1024 counts[max=1024, sum=16400]: global  213.55 | local  213.77 | multicast  205.08 | unicast  213.52 | local/global 1.001 | ranks multicasting dispatch: global 0, local 0
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=lopsided heavy_ranks=24 rho=2.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=  128 counts[max=128, sum=3080]: global   42.38 | local   41.20 | multicast   49.41 | unicast   41.06 | local/global 0.972 | ranks multicasting dispatch: global 0, local 0
+  tokens=  512 counts[max=512, sum=12296]: global  116.54 | local  116.81 | multicast  157.82 | unicast  116.54 | local/global 1.002 | ranks multicasting dispatch: global 0, local 0
+  tokens= 1024 counts[max=1024, sum=24584]: global  222.30 | local  222.40 | multicast  301.33 | unicast  222.29 | local/global 1.000 | ranks multicasting dispatch: global 0, local 0
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=balanced heavy_ranks=1 rho=2.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=  128 counts[max=128, sum=4096]: global   44.79 | local   43.59 | multicast   61.25 | unicast   42.37 | local/global 0.973 | ranks multicasting dispatch: global 0, local 0
+  tokens=  512 counts[max=512, sum=16384]: global  120.06 | local  119.92 | multicast  204.83 | unicast  120.28 | local/global 0.999 | ranks multicasting dispatch: global 0, local 0
+  tokens= 1024 counts[max=1024, sum=32768]: global  229.81 | local  230.01 | multicast  394.61 | unicast  229.92 | local/global 1.001 | ranks multicasting dispatch: global 0, local 0
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=rho heavy_ranks=1 rho=1.25 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=   64 counts[max=80, sum=2048]: global   31.89 | local   29.14 | multicast   37.43 | unicast   30.18 | local/global 0.914 | ranks multicasting dispatch: global 0, local 1
+  tokens=  256 counts[max=320, sum=8192]: global   75.39 | local   68.86 | multicast  109.55 | unicast   75.29 | local/global 0.913 | ranks multicasting dispatch: global 0, local 1
+  tokens=  512 counts[max=640, sum=16384]: global  142.49 | local  137.58 | multicast  208.25 | unicast  142.95 | local/global 0.966 | ranks multicasting dispatch: global 0, local 1
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=rho heavy_ranks=1 rho=2.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=   64 counts[max=128, sum=2048]: global   40.20 | local   29.76 | multicast   39.04 | unicast   39.28 | local/global 0.740 | ranks multicasting dispatch: global 0, local 1
+  tokens=  256 counts[max=512, sum=8192]: global  123.89 | local   73.89 | multicast  121.70 | unicast  123.69 | local/global 0.596 | ranks multicasting dispatch: global 0, local 1
+  tokens=  512 counts[max=1024, sum=16384]: global  243.55 | local  134.94 | multicast  233.84 | unicast  243.51 | local/global 0.554 | ranks multicasting dispatch: global 0, local 1
+NCCL version 2.32.3+cuda13.4
+nvl_hybrid rules, EP32, pattern=rho heavy_ranks=1 rho=4.0 thresholds=(1024, 1024) q=0.510; us per MoE layer (max over ranks, median of 20 replays of 16 layers)
+  tokens=   64 counts[max=256, sum=2048]: global   65.67 | local   36.14 | multicast   44.66 | unicast   65.22 | local/global 0.550 | ranks multicasting dispatch: global 0, local 1
+  tokens=  128 counts[max=512, sum=4096]: global  115.07 | local   59.55 | multicast   84.89 | unicast  114.97 | local/global 0.517 | ranks multicasting dispatch: global 0, local 1
+  tokens=  256 counts[max=1024, sum=8192]: global  221.47 | local  107.79 | multicast  153.84 | unicast  221.53 | local/global 0.487 | ranks multicasting dispatch: global 0, local 1

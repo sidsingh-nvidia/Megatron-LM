@@ -137,7 +137,11 @@ def snapshot_process_state():
     """Capture process-global settings a test may change; restoring puts back the values."""
     state = {
         # Set by every engine, cleared only by suspend(); breaks TestInferenceTopKRouter.
-        "inference_mode": (InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows),
+        # _use_bounded_mxfp8_rows is gone on branches without the MXFP8 row bound.
+        "inference_mode": (
+            InferenceMode._is_active,
+            getattr(InferenceMode, "_use_bounded_mxfp8_rows", None),
+        ),
         # Engines freeze the heap in the freeze gc modes and disable automatic collection in
         # freeze_overlap; only suspend() or shutdown() undoes it, so a test that stops short
         # leaves gc disabled and its frozen garbage unreclaimable for every later test.
@@ -161,7 +165,9 @@ def snapshot_process_state():
 
 def restore_process_state(state):
     """Return every item captured by `snapshot_process_state` to its captured value."""
-    InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows = state["inference_mode"]
+    InferenceMode._is_active, bounded_mxfp8_rows = state["inference_mode"]
+    if hasattr(InferenceMode, "_use_bounded_mxfp8_rows"):
+        InferenceMode._use_bounded_mxfp8_rows = bounded_mxfp8_rows
     gc_enabled, frozen = state["gc"]
     (gc.enable if gc_enabled else gc.disable)()
     if gc.get_freeze_count() != frozen:

@@ -1666,8 +1666,19 @@ class TransformerConfig(ModelParallelConfig):
 
     inference_moe_hybrid_threshold: int = 1024
     """With inference_moe_token_dispatcher_type='nvl_hybrid': the largest EP-wide token count
-    (summed over the EP ranks) per step that still multicasts; larger steps unicast. Multicast
-    has the lower latency, unicast moves less data. -1 always unicasts."""
+    (summed over the EP ranks) per step whose dispatch still multicasts; larger steps unicast.
+    Multicast has the lower latency, unicast moves less data. -1 always unicasts."""
+
+    inference_moe_hybrid_combine_threshold: Optional[int] = None
+    """With 'nvl_hybrid': as inference_moe_hybrid_threshold, for the combine (in-switch reduce
+    vs pull). None uses inference_moe_hybrid_threshold."""
+
+    inference_moe_hybrid_rule: Literal['global', 'global_imbalance', 'local'] = 'global'
+    """With 'nvl_hybrid', how each step's mode flags are chosen from every rank's token count:
+    'global' multicasts on every rank iff the EP-wide count is at most the threshold;
+    'global_imbalance' also accounts for the heaviest rank's count (same flags on every rank);
+    'local' additionally lets the heaviest senders of a lopsided step multicast while the others
+    unicast (per-rank flags, from a per-port bandwidth model). See NVLHybridDispatcher."""
 
     inference_moe_combine_precision: Literal['fp32', 'bf16'] = 'fp32'
     """Precision of the expert outputs that the 'nvls', 'nvl_a2a' and 'deepep' dispatchers

@@ -55,7 +55,12 @@ from megatron.core.inference.communication.torch_symm_triton import (
     multimem_reduce_scatter_v,
 )
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
-from megatron.core.inference.moe.metadata import fused_metadata_update
+from megatron.core.inference.moe.metadata import (
+    HYBRID_STEP_METADATA_LEN,
+    destination_probability,
+    fused_metadata_update,
+    hybrid_mode_params,
+)
 from megatron.core.inference.moe.trtllm_bf16 import mask_packed_tail, pack_routing
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -349,12 +354,14 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     """
 
     # ── Class-level NVLS step metadata ───────────────────────────────────────────
-    # Packed [4] int32: [valid_tokens, rank_token_offset, ep_max_tokens, multicast]; the last is
-    # the hybrid dispatcher's per-step mode flag (unused by the other dispatchers).
-    # Written in-place each step for stable CUDA graph addresses.
+    # Packed [5] int32: [valid_tokens, rank_token_offset, ep_max_tokens, dispatch_multicast,
+    # combine_reduce]; the last two are this rank's hybrid-dispatcher mode flags (unused by the
+    # other dispatchers). Written in-place each step for stable CUDA graph addresses.
     # _valid_tokens_tensor on the base is pointed at _step_metadata[0:1] on first
     # init, so experts.py can read valid_tokens via the base class interface.
-    _step_metadata: Optional[torch.Tensor] = None  # [4] int32
+    _step_metadata: Optional[torch.Tensor] = None  # [5] int32
+    # The hybrid dispatcher's int32 [MODE_PARAMS_LEN] mode parameters (metadata.py), built once.
+    _hybrid_mode_params: Optional[torch.Tensor] = None
     _per_rank_worst_case_token_count: int = 2048  # round_up_tokens(max_tokens) // tp_size
 
     # [1] int32 view onto context.gpu_view.real_token_count. Fixed GPU address;
@@ -429,12 +436,19 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
     @classmethod
     def _multicast_flag(cls) -> torch.Tensor:
+        """The hybrid dispatcher's dispatch flag: 1 multicasts the hidden rows."""
         return cls._step_metadata[3:4]
+
+    @classmethod
+    def _combine_reduce_flag(cls) -> torch.Tensor:
+        """The hybrid dispatcher's combine flag: 1 sums the partials with an in-switch reduce."""
+        return cls._step_metadata[4:5]
 
     @classmethod
     def _delete_buffers(cls):
         # needed by CI.
         cls._step_metadata = None
+        cls._hybrid_mode_params = None
         cls._symm_agv_hidden = None
         cls._symm_agv_routing = None
         cls._symm_agv_probs = None
@@ -550,11 +564,11 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             )
 
         # Initialise step-metadata tensor and wire base class valid_tokens pointer.
-        cls._step_metadata = torch.zeros(4, dtype=torch.int32, device=device)
+        cls._step_metadata = torch.zeros(HYBRID_STEP_METADATA_LEN, dtype=torch.int32, device=device)
         InferenceAllGatherDispatcherBase._valid_tokens_tensor = cls._step_metadata[0:1]
 
-    def _multicast_threshold(self) -> Optional[int]:
-        """The hybrid dispatcher's threshold for the step's multicast flag; None: no flag."""
+    def _mode_params(self) -> Optional[torch.Tensor]:
+        """The hybrid dispatcher's mode parameters for the metadata kernel; None: no mode flags."""
         return None
 
     def update_metadata(self, local_tokens: int) -> None:
@@ -580,7 +594,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             local_buf=cls._symm_metadata["tensor"],
             symm_mem_hdl=cls._symm_metadata["handle"],
             step_metadata=cls._step_metadata,
-            multicast_threshold=self._multicast_threshold(),
+            mode_params=self._mode_params(),
         )
         # TRT-LLM BF16 gathers packed routing into its own buffer and runs on its first host_rows
         # rows. On CUDA-graphed steps host_rows exceeds valid_tokens (each rank's graph size x EP,
@@ -967,22 +981,61 @@ class NVLAllToAllVDispatcher(NVLSAllGatherVDispatcher):
 class NVLHybridDispatcher(NVLAllToAllVDispatcher):
     """NVLink dispatcher that switches between multicast and unicast each step, on device.
 
-    Each step the metadata kernel sets a multicast flag (step_metadata[3]) on every rank to
-    valid_tokens <= config.inference_moe_hybrid_threshold, valid_tokens being the EP-wide token
-    count. While it is set, dispatch multicasts each hidden row to every rank and combine sums
-    the partials with an in-switch multimem.ld_reduce, as NVLSAllGatherVDispatcher does; above
-    the threshold it runs as NVLAllToAllVDispatcher (unicast to the token's destination ranks,
-    pull combine). Multicast costs one operation per row (low latency at small token counts);
+    Each step the metadata kernel sets two flags on every rank (step_metadata[3] for dispatch,
+    [4] for combine) from every rank's token count and config.inference_moe_hybrid_rule:
+      * 'global': multicast iff the EP-wide token count is at most the threshold
+        (inference_moe_hybrid_threshold for dispatch, inference_moe_hybrid_combine_threshold
+        for combine); the same flags on every rank;
+      * 'global_imbalance': as 'global', but the heaviest rank's count, weighted by a token's
+        expected remote destinations u, is subtracted first (threshold scaled by 1 - u/EP so a
+        balanced step switches at the same count); the same flags on every rank;
+      * 'local': as 'global', or this rank is a heavy sender under a per-port bandwidth model
+        (metadata.py): the heaviest ranks of a lopsided step multicast, the rest unicast.
+    A set dispatch flag multicasts each hidden row to every rank (as NVLSAllGatherVDispatcher);
+    a set combine flag sums the partials with an in-switch multimem.ld_reduce. Otherwise the
+    rank runs as NVLAllToAllVDispatcher (unicast to the token's destination ranks, pull
+    combine). Multicast costs one operation per row (low latency at small token counts);
     unicast moves each row only to the ranks that need it (less traffic at large ones).
 
-    The flag is device-side and fixed-address, so one CUDA graph covers both modes. Routing is
-    multicast in both modes, and the expert backends write a zero row for every valid token
-    without a local expert, which the in-switch reduce needs. Buffers and requirements are
-    NVLAllToAllVDispatcher's (bf16 combine buffer, expert_tensor_parallel_size == 1).
+    The flags are device-side and fixed-address, so one CUDA graph covers every mode. Flags may
+    differ across ranks and between dispatch and combine: routing is multicast in both modes,
+    the expert reads only rows routed to its rank (which arrive either way), and the expert
+    backends write a zero row for every valid token without a local expert, which the in-switch
+    reduce needs. Buffers and requirements are NVLAllToAllVDispatcher's (bf16 combine buffer,
+    expert_tensor_parallel_size == 1).
     """
 
-    def _multicast_threshold(self) -> Optional[int]:
-        return self.config.inference_moe_hybrid_threshold
+    def _mode_params(self) -> Optional[torch.Tensor]:
+        cls = NVLSAllGatherVDispatcher
+        if cls._hybrid_mode_params is None:
+            cfg = self.config
+            rule = cfg.inference_moe_hybrid_rule
+            assert rule in ("global", "global_imbalance", "local"), rule
+            dispatch_t = cfg.inference_moe_hybrid_threshold
+            combine_t = cfg.inference_moe_hybrid_combine_threshold
+            if combine_t is None:
+                combine_t = dispatch_t
+            ep = self.tp_size * self.ep_size
+            q = destination_probability(cfg.num_moe_experts, cfg.moe_router_topk, ep)
+            u = (ep - 1) * q
+            weight = 0.0
+            if rule == "global_imbalance" and ep > 1:
+                weight = u
+                scale = max(0.0, 1.0 - u / ep)
+                dispatch_t = dispatch_t if dispatch_t < 0 else int(dispatch_t * scale)
+                combine_t = combine_t if combine_t < 0 else int(combine_t * scale)
+            params = hybrid_mode_params(
+                dispatch_t,
+                combine_t,
+                dispatch_ep_max_weight=weight,
+                combine_ep_max_weight=weight,
+                local_rule=rule == "local",
+                dest_prob=q,
+            )
+            cls._hybrid_mode_params = torch.tensor(
+                params, dtype=torch.int32, device=torch.cuda.current_device()
+            )
+        return cls._hybrid_mode_params
 
     def _dispatch_collective(self, agv_h, agv_r, agv_p, hidden_states, probs):
         """Multicast or unicast the local hidden states; multicast the routing map and probs."""
@@ -1057,7 +1110,7 @@ class NVLHybridDispatcher(NVLAllToAllVDispatcher):
             self._local_routing_map,
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
-            multicast=self._multicast_flag(),
+            multicast=self._combine_reduce_flag(),
             per_rank_max_tokens=self._per_rank_worst_case_token_count,
             num_local_experts=self.num_local_experts,
         )
