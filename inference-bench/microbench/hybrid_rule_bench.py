@@ -44,6 +44,18 @@ def counts_for(pattern, tokens, ep, heavy_ranks, rho):
     return [heavy] + [rest // (ep - 1) + (1 if r < rest % (ep - 1) else 0) for r in range(ep - 1)]
 
 
+def routing(n, skew, gen):
+    """[n, TOPK] distinct global expert ids. skew 0: uniform; skew s > 0: experts drawn with
+    probability proportional to rank^-s over one fixed random ranking of the experts (the same on
+    every rank), i.e. a few hot experts, as real routing has."""
+    if skew <= 0:
+        return torch.rand(n, EXPERTS, device="cuda", generator=gen).topk(TOPK, dim=1).indices.long().contiguous()
+    order = torch.randperm(EXPERTS, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
+    weights = torch.empty(EXPERTS, device="cuda")
+    weights[order] = torch.arange(1, EXPERTS + 1, device="cuda", dtype=torch.float32) ** -skew
+    return torch.multinomial(weights.expand(n, -1), TOPK, replacement=False, generator=gen).long().contiguous()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pattern", choices=["balanced", "lopsided", "rho"], default="lopsided")
@@ -55,6 +67,8 @@ def main():
     ap.add_argument("--combine-threshold", type=int, default=None)
     ap.add_argument("--layers", type=int, default=16)
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--skew", type=float, default=0.0,
+                    help="Zipf exponent of expert popularity (0: uniform routing)")
     ap.add_argument("--csv", default="")
     args = ap.parse_args()
 
@@ -121,6 +135,7 @@ def main():
     rsv.zero_()
     if rank == 0:
         print(f"nvl_hybrid rules, EP{world}, pattern={args.pattern} heavy_ranks={args.heavy_ranks} rho={args.rho} "
+              f"skew={args.skew} (uniform: {(world - 1) * q + 1:.1f} destination ranks per token incl. own) "
               f"thresholds=({args.threshold}, {combine_t}) q={q:.3f}; us per MoE layer (max over ranks, "
               f"median of {args.iters} replays of {args.layers} layers)", flush=True)
 
@@ -131,8 +146,18 @@ def main():
         n = counts[rank]
         gen = torch.Generator(device="cuda").manual_seed(1000 + rank)
         x = (torch.randn(n, HIDDEN, device="cuda", generator=gen) * 0.5).bfloat16()
-        ids = torch.rand(n, EXPERTS, device="cuda", generator=gen).topk(TOPK, dim=1).indices.long().contiguous()
+        ids = routing(n, args.skew, gen)
         probs = torch.rand(n, TOPK, device="cuda", generator=gen)
+        # Routing statistics over all ranks: distinct destination ranks per token, and the rows
+        # each rank receives (a token counts once per destination rank).
+        dest = torch.zeros(n, world, dtype=torch.bool, device="cuda")
+        dest.scatter_(1, ids // local_experts, True)
+        stats = torch.stack([dest.sum(1).float().sum(), torch.tensor(float(n), device="cuda")])
+        recv = dest.sum(0).float()
+        dist.all_reduce(stats)
+        dist.all_reduce(recv)
+        mean_dest = (stats[0] / stats[1].clamp(min=1)).item()
+        hot_share = (recv.max() / recv.mean().clamp(min=1e-9)).item()
 
         def layer(d):
             d.routing_map = ids
@@ -184,17 +209,19 @@ def main():
             print(f"  tokens={tokens:5d} counts[max={max(counts)}, sum={sum(counts)}]: "
                   + " | ".join(f"{r} {meds[r]:7.2f}" for r in RULES)
                   + f" | local/global {meds['local'] / meds['global']:.3f}"
-                  + f" | ranks multicasting dispatch: global {mc['global']}, local {mc['local']}",
+                  + f" | ranks multicasting dispatch: global {mc['global']}, local {mc['local']}"
+                  + f" | dest ranks/token {mean_dest:.1f}, hottest rank {hot_share:.2f}x mean rows",
                   flush=True)
             for r in RULES:
-                rows.append((args.pattern, world, args.heavy_ranks, args.rho, tokens, max(counts), sum(counts),
-                             r, meds[r], mc[r]))
+                rows.append((args.pattern, world, args.heavy_ranks, args.rho, args.skew, tokens, max(counts),
+                             sum(counts), r, meds[r], mc[r], round(mean_dest, 2), round(hot_share, 3)))
         dist.barrier()
     if rank == 0 and args.csv:
         new = not os.path.exists(args.csv)
         with open(args.csv, "a") as f:
             if new:
-                f.write("pattern,ep,heavy_ranks,rho,tokens,max_count,sum_count,rule,us_per_layer,ranks_multicasting\n")
+                f.write("pattern,ep,heavy_ranks,rho,skew,tokens,max_count,sum_count,rule,us_per_layer,"
+                        "ranks_multicasting,dest_ranks_per_token,hottest_rank_rows_vs_mean\n")
             for r in rows:
                 f.write(",".join(str(c) for c in r) + "\n")
     NVLSAllGatherVDispatcher._delete_buffers()
