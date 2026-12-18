@@ -7,6 +7,7 @@ comparable.
 
 Prompts:
   --dataset gsm8k     GSM8K test questions (~100 tokens each, via HF datasets).
+  --dataset wildchat  WildChat-1M first user turns, as the steady client sends them.
   --dataset sharegpt  ShareGPT prompts from --sharegpt-path (<= 1024 tokens each); --min-isl
                       keeps only prompts with at least that many tokens.
   --dataset swe       real SWE-agent conversations: the trajectories (*.traj.json) under --swe-trajs,
@@ -45,6 +46,11 @@ def load_prompts(dataset, isl, min_isl, sharegpt_path):
 
         rows = load_dataset("openai/gsm8k", "main", split="test")
         questions = [row["question"] for row in rows]
+    elif dataset == "wildchat":
+        # The steady client's chat prompts (WildChat-1M first user turns), so both clients agree.
+        from steady_client import load_wildchat
+
+        questions = load_wildchat()
     else:
         # Entries are [prompt, prompt_tokens, output_tokens].
         with open(sharegpt_path) as f:
@@ -131,7 +137,9 @@ def post(server, path):
     """POST with an empty body; the JSON reply, or the status and text when it isn't JSON (vLLM's
     /start_profile and /stop_profile reply with an empty body)."""
     req = urllib.request.Request(f"{server}{path}", data=b"", method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    # vLLM's /stop_profile returns only once its profiler has flushed, which takes minutes for a
+    # long capture on a large instance.
+    with urllib.request.urlopen(req, timeout=900) as resp:
         body = resp.read()
         try:
             return json.loads(body)
@@ -167,7 +175,7 @@ def main():
     parser.add_argument("--server", default="http://localhost:5000")
     parser.add_argument("--batch-sizes", type=int, nargs="+", required=True)
     parser.add_argument("--osl", type=int, default=1024)
-    parser.add_argument("--dataset", choices=["gsm8k", "sharegpt", "swe"], default="gsm8k")
+    parser.add_argument("--dataset", choices=["gsm8k", "sharegpt", "swe", "wildchat"], default="gsm8k")
     parser.add_argument("--swe-trajs", default=None, help="swe: directory searched for *.traj.json")
     parser.add_argument("--sharegpt-path", default=SHAREGPT_PATH)
     parser.add_argument("--min-isl", type=int, default=0, help="sharegpt: min prompt tokens")

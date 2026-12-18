@@ -19,7 +19,12 @@ it checks:
   * CUDA graph capture and replay of dispatch + expert stub + combine;
   * the hybrid dispatcher (VLLM_NVLINK_AGRS_HYBRID_THRESHOLD), always-multicast, always-unicast
     and mixed: routing and every row routed to one of a rank's experts gathered as above, and the
-    combine as above, eager and under a CUDA graph.
+    combine as above, eager and under a CUDA graph; separate dispatch / combine thresholds and the
+    global_imbalance and local rules (lopsided counts, so the local rule's flags differ across
+    ranks), with both flags checked against metadata.hybrid_mode_flags;
+  * padding masking: rows the forward context's is_padding marks (and rows past its end) are
+    gathered with topk ids -1 and combine to zero; mask_padding_rows with a sequence-parallel
+    row offset against a torch reference.
 
 Prints one PASS/FAIL line per case on rank 0 and exits non-zero on failure.
 """
@@ -49,6 +54,9 @@ class StubManager(minf.NvlinkAgRsAll2AllManager):
     def __init__(self, group, combine_dtype="auto", hybrid_threshold=None):
         # Skip All2AllManagerBase.__init__ (needs vLLM's parallel groups).
         self.hybrid_threshold = hybrid_threshold
+        self.hybrid_combine_threshold = hybrid_threshold
+        self.hybrid_rule = "global"
+        self.topk = None
         self.num_experts = NUM_EXPERTS
         self.per_rank_max = PER_RANK_MAX
         self.combine_dtype_mode = combine_dtype
@@ -61,6 +69,14 @@ class StubManager(minf.NvlinkAgRsAll2AllManager):
             world_size=dist.get_world_size(group), rank_in_group=dist.get_rank(group),
         )
         self.sizes = None
+
+    def set_hybrid(self, threshold, combine_threshold=None, rule="global", topk=None):
+        self.hybrid_threshold = threshold
+        self.hybrid_combine_threshold = threshold if combine_threshold is None else combine_threshold
+        self.hybrid_rule = rule
+        self.topk = topk
+        for st in self._states.values():
+            st.mode_params = None  # rebuilt from the new settings on the next metadata update
 
     def _get_comm_group(self, is_sequence_parallel):
         return self.comm
@@ -208,11 +224,15 @@ def run_graph_case(mgr, hidden, topk, rank, ws, gen):
     return counts, errors
 
 
-def run_hybrid_case(mgr, hidden, topk, gen, rank, ws, threshold):
+def run_hybrid_case(mgr, hidden, topk, gen, rank, ws, threshold, combine_threshold=None,
+                    rule="global", lopsided=False):
     """Hybrid dispatch + stub experts + combine; rows without a local expert are not compared."""
-    mgr.hybrid_threshold = threshold
+    mgr.set_hybrid(threshold, combine_threshold, rule, topk)
     mgr.combine_dtype_mode = "auto"
     counts = torch.randint(0, PER_RANK_MAX + 1, (ws,), generator=gen).tolist()
+    if lopsided:
+        # One "prefilling engine" (ranks 0 and 1 tied, as an engine's SP ranks are), the rest small.
+        counts = [PER_RANK_MAX if r < 2 else int(c) % 16 for r, c in enumerate(counts)]
     mgr.sizes = counts
     local, total = counts[rank], sum(counts)
     lgen = torch.Generator().manual_seed(4321 + 17 * rank + hidden + topk)
@@ -236,9 +256,71 @@ def run_hybrid_case(mgr, hidden, topk, gen, rank, ws, threshold):
         tol = 2e-2 * max(1.0, exp.abs().max().item())
         if err > tol:
             errors.append(f"combine err {err:.4g} > tol {tol:.4g}")
-    flag = int(mgr._states["test"].multicast_flag().item())
-    if flag != int(total <= threshold):
-        errors.append(f"multicast flag {flag} for {total} tokens, threshold {threshold}")
+    st = mgr._states["test"]
+    flags = (int(st.multicast_flag().item()), int(st.combine_reduce_flag().item()))
+    ref = minf.metadata.hybrid_mode_flags(st.mode_params.tolist(), counts, rank)
+    if flags != ref:
+        errors.append(f"flags (dispatch, combine) {flags} != reference {ref} for counts {counts}")
+    if rule == "global":
+        ct = threshold if combine_threshold is None else combine_threshold
+        if ref != (int(total <= threshold), int(total <= ct)):
+            errors.append(f"global flags {ref} for {total} tokens, thresholds {threshold}/{ct}")
+    flag_list = [torch.zeros(2, dtype=torch.int32, device="cuda") for _ in range(ws)]
+    dist.all_gather(flag_list, torch.tensor(flags, dtype=torch.int32, device="cuda"))
+    return (counts, [tuple(f.tolist()) for f in flag_list]), errors
+
+
+def run_padding_case(mgr, hidden, topk, gen, rank, ws, threshold):
+    """is_padding marks a tail of each rank's rows (and is shorter than the rows on rank 0):
+    those rows must arrive with ids -1 and combine to zero; the real rows as usual."""
+    mgr.set_hybrid(threshold, topk=topk) if threshold is not None else mgr.set_hybrid(None)
+    mgr.combine_dtype_mode = "auto"
+    counts = torch.randint(8, PER_RANK_MAX + 1, (ws,), generator=gen).tolist()
+    mgr.sizes = counts
+    local, total = counts[rank], sum(counts)
+    real = int(torch.randint(0, local + 1, (1,), generator=torch.Generator().manual_seed(rank + 7)))
+    # Rank 0's mask ends before its rows do (rows past it count as padding, as under SP chunking).
+    mask_len = local - 3 if rank == 0 else local
+    real = min(real, mask_len)
+    is_padding = torch.arange(mask_len, device="cuda") >= real
+    lgen = torch.Generator().manual_seed(555 + 17 * rank + hidden + topk)
+    h, w, ids, _, _ = make_inputs(local, hidden, topk, lgen)
+    ids_before = ids.clone()
+    errors = []
+    with override_forward_context(SimpleNamespace(is_padding=is_padding)):
+        gh, gw, gids = mgr.dispatch(h, w, ids)
+        masked = ids.clone()
+        masked[real:] = -1
+        ref_ids = ref_all_gather(masked, counts)
+        if gids.dtype != ids.dtype:
+            errors.append(f"gathered ids are {gids.dtype}, the input's {ids.dtype}")
+        if not torch.equal(gids, ref_ids):
+            errors.append("gathered ids do not match the padding-masked reference")
+        if not torch.equal(ids, ids_before):
+            errors.append("dispatch modified the caller's topk_ids")
+        part = mgr.allocate_combine_input((total, hidden), torch.bfloat16, h.device)
+        expert_stub(gh, gw, gids, rank, ws, part)
+        out = torch.full((local, hidden), float("nan"), dtype=torch.bfloat16, device=h.device)
+        mgr.combine_into_output(part, out)
+    exp = expected_combine(h, w, masked, ws, torch.bfloat16)
+    if local:
+        if not bool((out[real:] == 0).all()):
+            errors.append("padding rows did not combine to zero")
+        err = (out[:real].float() - exp[:real]).abs().max().item() if real else 0.0
+        tol = 2e-2 * max(1.0, exp.abs().max().item())
+        if err > tol:
+            errors.append(f"combine err {err:.4g} > tol {tol:.4g}")
+    # The kernel with a sequence-parallel row offset, against torch.
+    n, off = 37, 50
+    pad = torch.rand(100, generator=gen).to("cuda") < 0.3
+    src = torch.randint(0, NUM_EXPERTS, (n, topk), generator=gen, dtype=torch.int32).to("cuda")
+    g = torch.arange(n, device="cuda") + off
+    is_pad = (g >= 80) | pad[:80][g.clamp(max=79)]
+    for dt in (None, torch.int64):
+        got = minf.padding_mask.mask_padding_rows(src, pad[:80], off, out_dtype=dt)
+        ref = torch.where(is_pad[:, None], -1, src).to(dt or src.dtype)
+        if got.dtype != ref.dtype or not torch.equal(got, ref):
+            errors.append(f"mask_padding_rows (out_dtype={dt}) with a row offset mismatches torch")
     return counts, errors
 
 
@@ -320,16 +402,39 @@ def main():
                 except Exception:
                     counts, errors = None, [traceback.format_exc()]
                 report(f"hybrid threshold={threshold} hidden={hidden} topk={topk}", counts, errors)
+    # Separate combine threshold; global_imbalance; local with lopsided counts (and a never-
+    # multicast global threshold, so only the local term multicasts).
+    for kw in (dict(threshold=PER_RANK_MAX * ws, combine_threshold=-1),
+               dict(threshold=-1, combine_threshold=10**9),
+               dict(threshold=PER_RANK_MAX * ws // 2, rule="global_imbalance"),
+               dict(threshold=-1, rule="local", lopsided=True),
+               dict(threshold=-1, rule="local"),
+               dict(threshold=PER_RANK_MAX * ws // 2, rule="local", lopsided=True)):
+        seed += 1
+        gen = torch.Generator().manual_seed(seed)
+        try:
+            counts, errors = run_hybrid_case(mgr, 2688, 6, gen, rank, ws, **kw)
+        except Exception:
+            counts, errors = None, [traceback.format_exc()]
+        report(f"hybrid {kw} -> (counts, per-rank flags)", counts, errors)
+    for threshold in (None, -1, 10**9):
+        seed += 1
+        gen = torch.Generator().manual_seed(seed)
+        try:
+            counts, errors = run_padding_case(mgr, 2688, 6, gen, rank, ws, threshold)
+        except Exception:
+            counts, errors = None, [traceback.format_exc()]
+        report(f"padding mask hybrid_threshold={threshold}", counts, errors)
     for hidden, topk in ((2688, 6), (4096, 22)):
         seed += 1
         gen = torch.Generator().manual_seed(seed)
-        mgr.hybrid_threshold = PER_RANK_MAX * ws // 2
+        mgr.set_hybrid(PER_RANK_MAX * ws // 2, topk=topk)
         try:
             counts, errors = run_graph_case(mgr, hidden, topk, rank, ws, gen)
         except Exception:
             counts, errors = None, [traceback.format_exc()]
         report(f"hybrid cudagraph hidden={hidden} topk={topk}", counts, errors)
-    mgr.hybrid_threshold = None
+    mgr.set_hybrid(None)
 
     if rank == 0:
         print(f"SUMMARY: {n_pass} passed, {n_fail} failed", flush=True)

@@ -50,6 +50,17 @@ Environment knobs (all optional):
   Needs the routing before dispatch, so the plugin selects the modular TRT-LLM BF16 experts
   (``dispatch``) instead of the monolithic ones (``dispatch_router_logits``), bf16 expert
   outputs, and linear expert placement.
+* ``VLLM_NVLINK_AGRS_HYBRID_COMBINE_THRESHOLD``: the combine's threshold (default: the dispatch's).
+  Dispatch and combine get separate flags (step_metadata[3] and [4]), as in Megatron.
+* ``VLLM_NVLINK_AGRS_HYBRID_RULE``: ``global`` (default) | ``global_imbalance`` | ``local``, as
+  Megatron's ``inference_moe_hybrid_rule``. ``local`` also multicasts on a rank whose own token
+  count dominates the step (e.g. the ranks of the one engine that prefills), so the flags may
+  differ across ranks; use it on a PD prefill pool.
+
+Padding: rows of the dispatched routing that are CUDA-graph / DP padding (the forward context's
+``is_padding``) are routed to expert -1 before dispatch, as Megatron's mask_routing_padding does, so
+the experts skip them and write zero rows. The token-count metadata (and so the mode rule) uses the
+padded row counts, also as in Megatron.
 """
 
 from __future__ import annotations
@@ -69,7 +80,13 @@ from ..all2all import AgRsAll2AllManager
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG, ep_collectives_max_num_blocks
 from .barrier import BARRIER_STATE_BYTES, register_barrier_state
 from .hybrid_v import hybrid_combine_v, hybrid_dispatch_v
-from .metadata import fused_metadata_update
+from .metadata import (
+    HYBRID_STEP_METADATA_LEN,
+    destination_probability,
+    fused_metadata_update,
+    hybrid_mode_params,
+)
+from .padding_mask import mask_padding_rows
 from .variable_collectives import (
     multimem_all_gather_v,
     multimem_all_gatherv_2tensor,
@@ -152,8 +169,8 @@ class _GroupState:
     rank: int
     world_size: int
     per_rank_max: int
-    # [4] int32: [total tokens, this rank's row offset, max tokens over ranks, multicast flag
-    # (hybrid only)].
+    # [5] int32: [total tokens, this rank's row offset, max tokens over ranks, dispatch multicast
+    # flag, combine in-switch-reduce flag] (the flags: hybrid only).
     step_metadata: torch.Tensor
     meta_buf: torch.Tensor
     meta_hdl: Any
@@ -163,6 +180,8 @@ class _GroupState:
     last_local_tokens: int = -1
     # Hybrid: the last dispatch's local topk ids (int64), which the combine pulls by.
     local_ids: torch.Tensor | None = None
+    # Hybrid: int32 [MODE_PARAMS_LEN] mode-rule parameters (metadata.hybrid_mode_params).
+    mode_params: torch.Tensor | None = None
 
     @property
     def global_max(self) -> int:
@@ -176,6 +195,9 @@ class _GroupState:
 
     def multicast_flag(self) -> torch.Tensor:
         return self.step_metadata[3:4]
+
+    def combine_reduce_flag(self) -> torch.Tensor:
+        return self.step_metadata[4:5]
 
     def buffer(self, role: str, row_bytes: int) -> tuple[torch.Tensor, Any]:
         key = (role, row_bytes)
@@ -218,6 +240,14 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
         self._states: dict[str, _GroupState] = {}
         threshold = os.environ.get("VLLM_NVLINK_AGRS_HYBRID_THRESHOLD")
         self.hybrid_threshold = int(threshold) if threshold else None
+        combine_threshold = os.environ.get("VLLM_NVLINK_AGRS_HYBRID_COMBINE_THRESHOLD")
+        self.hybrid_combine_threshold = (
+            int(combine_threshold) if combine_threshold else self.hybrid_threshold)
+        self.hybrid_rule = os.environ.get("VLLM_NVLINK_AGRS_HYBRID_RULE", "global").lower()
+        assert self.hybrid_rule in ("global", "global_imbalance", "local"), (
+            f"VLLM_NVLINK_AGRS_HYBRID_RULE={self.hybrid_rule!r}; "
+            "expected global, global_imbalance or local")
+        self.topk = None
         self.num_experts = None
         if self.hybrid_threshold is not None:
             assert self.combine_dtype_mode != "fp32", "the hybrid combine is bf16 only"
@@ -232,7 +262,8 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             "Using nvlink_allgather_reducescatter all2all manager (Megatron-Core inference NVLS "
             "AllGather-V / ReduceScatter-V%s), max %d tokens per rank, combine dtype %s.",
             "" if self.hybrid_threshold is None else
-            f", nvl_hybrid: unicast above {self.hybrid_threshold} EP-wide tokens",
+            f", nvl_hybrid: {self.hybrid_rule} rule, dispatch threshold {self.hybrid_threshold}, "
+            f"combine threshold {self.hybrid_combine_threshold} EP-wide tokens",
             self.per_rank_max, self.combine_dtype_mode,
         )
 
@@ -261,7 +292,7 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             rank=comm_group.rank_in_group,
             world_size=world_size,
             per_rank_max=self.per_rank_max,
-            step_metadata=torch.zeros(4, dtype=torch.int32, device="cuda"),
+            step_metadata=torch.zeros(HYBRID_STEP_METADATA_LEN, dtype=torch.int32, device="cuda"),
             meta_buf=meta_buf[: world_size * 4].view(torch.int32),
             meta_hdl=meta_hdl,
         )
@@ -293,11 +324,51 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             local_buf=st.meta_buf,
             symm_mem_hdl=st.meta_hdl,
             step_metadata=st.step_metadata,
-            multicast_threshold=self.hybrid_threshold,
+            mode_params=self._mode_params(st),
         )
         # Strong reference: an id() could be reused by the next context.
         st.last_ctx = ctx
         st.last_local_tokens = local_tokens
+
+    def _mode_params(self, st: _GroupState) -> torch.Tensor | None:
+        """The hybrid mode rule's device parameters; as Megatron's NVLHybridDispatcher._mode_params."""
+        if self.hybrid_threshold is None:
+            return None
+        if st.mode_params is None:
+            assert self.topk is not None, "nvl_hybrid: mode parameters before the first dispatch"
+            ep = st.world_size
+            q = destination_probability(self.num_experts, self.topk, ep)
+            u = (ep - 1) * q
+            dispatch_t, combine_t, weight = self.hybrid_threshold, self.hybrid_combine_threshold, 0.0
+            if self.hybrid_rule == "global_imbalance" and ep > 1:
+                weight = u
+                scale = max(0.0, 1.0 - u / ep)
+                dispatch_t = dispatch_t if dispatch_t < 0 else int(dispatch_t * scale)
+                combine_t = combine_t if combine_t < 0 else int(combine_t * scale)
+            params = hybrid_mode_params(
+                dispatch_t, combine_t,
+                dispatch_ep_max_weight=weight, combine_ep_max_weight=weight,
+                local_rule=self.hybrid_rule == "local", dest_prob=q,
+            )
+            st.mode_params = torch.tensor(params, dtype=torch.int32, device="cuda")
+            logger.info("nvl_hybrid mode parameters (EP %d, top-%d, q=%.4f): %s",
+                        ep, self.topk, q, params)
+        return st.mode_params
+
+    def _mask_padding(self, topk_ids: torch.Tensor, is_sequence_parallel: bool,
+                      dtype: torch.dtype) -> torch.Tensor:
+        """topk_ids as ``dtype``, with the padding rows routed to expert -1 (a new tensor; with no
+        padding mask in the forward context, just the cast)."""
+        ctx = get_forward_context() if is_forward_context_available() else None
+        is_padding = getattr(ctx, "is_padding", None) if ctx is not None else None
+        if is_padding is None:
+            return topk_ids.to(dtype).contiguous()
+        sp_rank = 0
+        if is_sequence_parallel:
+            from vllm.distributed import get_tp_group
+            sp_rank = get_tp_group().rank_in_group
+        return mask_padding_rows(topk_ids.contiguous(), is_padding.contiguous(),
+                                 sp_rank * topk_ids.shape[0], out_dtype=dtype)
 
     # ── Gather ────────────────────────────────────────────────────────────────
 
@@ -393,13 +464,18 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
         is_sequence_parallel: bool = False,
         extra_tensors: list[torch.Tensor] | None = None,
     ):
+        if self.topk is None:
+            self.topk = topk_ids.shape[1]
         _, st, total = self._sizes_and_state(hidden_states.shape[0], is_sequence_parallel)
         if st is None:
             return super().dispatch(hidden_states, topk_weights, topk_ids,
                                     is_sequence_parallel, extra_tensors)
         if self.hybrid_threshold is not None:
-            return self._hybrid_dispatch(st, total, hidden_states, topk_weights, topk_ids,
-                                         extra_tensors)
+            # The hybrid kernels take int64 ids: mask and cast in one pass.
+            ids = self._mask_padding(topk_ids, is_sequence_parallel, torch.int64)
+            return self._hybrid_dispatch(st, total, hidden_states, topk_weights, ids,
+                                         topk_ids.dtype, extra_tensors)
+        topk_ids = self._mask_padding(topk_ids, is_sequence_parallel, topk_ids.dtype)
         tensors = [hidden_states, topk_weights, topk_ids] + list(extra_tensors or [])
         out = self._gather(st, tensors, total, role="d")
         if extra_tensors is None:
@@ -410,15 +486,16 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
         assert self.num_experts % st.world_size == 0, (self.num_experts, st.world_size)
         return self.num_experts // st.world_size
 
-    def _hybrid_dispatch(self, st, total, hidden_states, topk_weights, topk_ids, extra_tensors):
+    def _hybrid_dispatch(self, st, total, hidden_states, topk_weights, ids, ids_dtype,
+                         extra_tensors):
         """Multicast or unicast the hidden rows (device flag); multicast the routing."""
         local, hidden = hidden_states.shape
-        topk = topk_ids.shape[1]
+        topk = ids.shape[1]
         # The kernel copies 16-byte packs, so any dtype works: bf16, or rows quantized before
         # dispatch (e.g. MXFP8 for TRT-LLM MXFP4 experts; their scales go as extra tensors).
         assert (hidden * hidden_states.element_size()) % 16 == 0, (
             "hybrid dispatch: hidden rows must be a multiple of 16 bytes")
-        ids = topk_ids.to(torch.int64).contiguous()
+        assert ids.dtype == torch.int64 and ids.is_contiguous()
         weights = topk_weights.contiguous()
         assert weights.shape == ids.shape and (topk * weights.element_size()) % 8 == 0, (
             "hybrid dispatch: topk weights rows must be 8-byte aligned")
@@ -440,7 +517,7 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
             num_local_experts=self._num_local_experts(st),
         )
         st.local_ids = ids
-        out = [out_h[:total], out_w[:total], out_i[:total].to(topk_ids.dtype)]
+        out = [out_h[:total], out_w[:total], out_i[:total].to(ids_dtype)]
         if extra_tensors is None:
             return tuple(out)
         return (*out, self._gather(st, list(extra_tensors), total, role="dx"))
@@ -517,7 +594,7 @@ class NvlinkAgRsAll2AllManager(AgRsAll2AllManager):
                 st.local_ids,
                 rank_token_offset=st.rank_token_offset(),
                 ep_max_tokens=st.ep_max_tokens(),
-                multicast=st.multicast_flag(),
+                multicast=st.combine_reduce_flag(),
                 per_rank_max_tokens=st.per_rank_max,
                 num_local_experts=self._num_local_experts(st),
             )

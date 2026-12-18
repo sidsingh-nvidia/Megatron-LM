@@ -107,8 +107,14 @@ fi
 # nvlink_allgather_reducescatter (the image's vLLM fixes the --all2all-backend choices at import).
 # NVLINK_HYBRID_THRESHOLD=<tokens> (implies NVLINK_AGRS=1): Megatron's nvl_hybrid dispatcher,
 # multicast up to that many EP-wide tokens per step, unicast above (Megatron's default: 1024).
+# NVLINK_HYBRID_COMBINE_THRESHOLD: the combine's threshold (default: NVLINK_HYBRID_THRESHOLD).
+# NVLINK_HYBRID_RULE: global | global_imbalance | local, as launch_minf.sh's HYBRID_RULE (default:
+# global); PREFILL_NVLINK_HYBRID_RULE: with PD, the prefill instances' rule (default: the same).
 [ -n "${NVLINK_HYBRID_THRESHOLD:-}" ] && NVLINK_AGRS=1 && \
-    export VLLM_NVLINK_AGRS_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD}
+    export VLLM_NVLINK_AGRS_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD} \
+           VLLM_NVLINK_AGRS_HYBRID_RULE=${NVLINK_HYBRID_RULE:-global}
+[ -n "${NVLINK_HYBRID_COMBINE_THRESHOLD:-}" ] && \
+    export VLLM_NVLINK_AGRS_HYBRID_COMBINE_THRESHOLD=${NVLINK_HYBRID_COMBINE_THRESHOLD}
 if [ "${NVLINK_AGRS:-0}" == "1" ]; then
     NVLINK_AGRS_PLUGIN=${NVLINK_AGRS_PLUGIN:-${PWD}/inference-bench/server/vllm_nvlink_agrs_plugin}
     [ -d "${NVLINK_AGRS_PLUGIN}" ] || { echo "NVLINK_AGRS=1: no plugin at ${NVLINK_AGRS_PLUGIN}"; exit 1; }
@@ -282,6 +288,8 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
         echo "VLLM_PD_TP x VLLM_PD_DP = $((VTP * VDP)) GPUs must be a multiple of 4 and divide both pools"; exit 1; }
     if (( NODE_RANK < P_NODES )); then
         ROLE=prefill; KV_ROLE=kv_producer; POOL_RANK=${NODE_RANK}
+        [ -n "${PREFILL_NVLINK_HYBRID_RULE:-}" ] && \
+            export VLLM_NVLINK_AGRS_HYBRID_RULE=${PREFILL_NVLINK_HYBRID_RULE}
     else
         ROLE=decode; KV_ROLE=kv_consumer; POOL_RANK=$(( NODE_RANK - P_NODES ))
     fi
@@ -344,16 +352,13 @@ if [ "${PD:-0}" == "1" ] && [ "${NUM_NODES}" -gt 1 ]; then
     "${PD_PRE[@]}" vllm serve "${ARGS[@]}" "${PD_ARGS[@]}" > "${LOG}" 2>&1 &
     SERVER_PID=$!
     # Under PROFILE the client touches <exp dir>/done instead of cancelling the job: stop nsys with
-    # SIGINT so it writes its report, then export it to SQLite with the same nsys.
+    # SIGINT so it writes its report. Only the .nsys-rep is written in the job; export it to SQLite
+    # afterwards (an export in the job can be cut off when the job ends).
     pd_profile_stop() {
         while kill -0 "${SERVER_PID}" 2>/dev/null && [ ! -f "${EXP_DIR}/done" ]; do sleep 10; done
         sleep 60
         kill -INT "${SERVER_PID}" 2>/dev/null
         wait "${SERVER_PID}"
-        for rep in "${EXP_DIR}"/trace_${ROLE}_node${NODE_RANK}*.nsys-rep; do
-            [ -f "${rep}" ] && nsys export --type sqlite --force-overwrite true -o "${rep%.nsys-rep}.sqlite" "${rep}" \
-                > /dev/null 2>&1
-        done
         exit 0
     }
     if [ "${NODE_RANK}" != "0" ]; then
@@ -580,7 +585,7 @@ if [ "${NODE_RANK}" == "0" ]; then
 EXP_NAME=${EXP_NAME:-run}
 SLURM_JOB_ID=${SLURM_JOB_ID}
 TOKENIZER=${HF_MODEL}
-FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} NVLINK_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD:-} SP_SHARED_TP=${SP_SHARED_TP:-0} PROFILE=${PROFILE:-0}
+FRAMEWORK=vllm MODEL=${MODEL:-nanov3p5} NODES=${NUM_NODES} TP=${TP} DP=${DP} EP=$((TP * DP)) PREFIX_CACHING=${PREFIX_CACHING:-1} FP8_RECIPE=${FP8_RECIPE:-} NVLINK_AGRS=${NVLINK_AGRS:-0} NVLINK_HYBRID_THRESHOLD=${NVLINK_HYBRID_THRESHOLD:-} NVLINK_HYBRID_COMBINE_THRESHOLD=${NVLINK_HYBRID_COMBINE_THRESHOLD:-} NVLINK_HYBRID_RULE=${NVLINK_HYBRID_RULE:-global} PREFILL_NVLINK_HYBRID_RULE=${PREFILL_NVLINK_HYBRID_RULE:-} SP_SHARED_TP=${SP_SHARED_TP:-0} PROFILE=${PROFILE:-0}
 CMD=vllm serve ${ARGS[*]}
 EOF
 fi
@@ -604,12 +609,8 @@ serve() {
         sleep 60
         kill -INT "${SERVER_PID}" 2>/dev/null
         wait "${SERVER_PID}"
-        # SQLite copies for analysis, with this nsys: the image installs a newer nsys than other
-        # images carry, and an older nsys cannot open its reports.
-        for rep in "${EXP_DIR}"/trace_node${NODE_RANK}*.nsys-rep; do
-            [ -f "${rep}" ] && nsys export --type sqlite --force-overwrite true -o "${rep%.nsys-rep}.sqlite" "${rep}" \
-                > /dev/null 2>&1
-        done
+        # Only the .nsys-rep is written in the job. Export to SQLite afterwards with an nsys at
+        # least as new as the one installed here (older ones cannot open its reports).
         exit 0
     fi
     wait "${SERVER_PID}"

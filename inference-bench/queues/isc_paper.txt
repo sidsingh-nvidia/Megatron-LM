@@ -1,0 +1,38 @@
+# Every run behind the ISC'26 paper's figures (see inference-bench/ISC_PAPER_EXPERIMENTS.md), in the
+# settings they ran with. Submit from the Megatron-LM repo root:
+#   nohup inference-bench/run_queue.sh inference-bench/queues/isc_paper.txt > isc_paper_queue.log 2>&1 &
+# Each line is one run.sh call (16 GB200 nodes: 8 prefill + 8 decode, one NVL72 rack).
+
+# --- Figures 1 and 2 (left): SWE agents, Megatron Inference; two jobs per dispatcher (load levels split) ---
+inference-bench/configs/disagg/ultrav3_pd_swe.env DISPATCHER=nvl_hybrid PREFILL_HYBRID_RULE=local BENCH="50 100 150 200 250" EXP_NAME=ultra_pd_swe_hybrid_local
+inference-bench/configs/disagg/ultrav3_pd_swe.env DISPATCHER=nvl_hybrid PREFILL_HYBRID_RULE=local BENCH="12 25 300 350 400" EXP_NAME=ultra_pd_swe_hybrid_local_w12_25_300_400
+inference-bench/configs/disagg/ultrav3_pd_swe.env DISPATCHER=deepep BENCH="50 100 150 200 250" EXP_NAME=ultra_pd_swe_deepep_allfixes
+inference-bench/configs/disagg/ultrav3_pd_swe.env DISPATCHER=deepep BENCH="12 25 300 350 400" EXP_NAME=ultra_pd_swe_deepep_allfixes_w12_25_300_400
+
+# --- Figure 2 (right): SWE agents, vLLM ---
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local BENCH="12 25 50 100" EXP_NAME=ultra_pd_swe_vllm_hyb_v3a
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local BENCH="150 200 250" EXP_NAME=ultra_pd_swe_vllm_hyb_v3b
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm BENCH="12 25 50 100" EXP_NAME=ultra_pd_swe_vllm_fi_a2a_v2a
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm BENCH="150 200 250" EXP_NAME=ultra_pd_swe_vllm_fi_a2a_v2b
+
+# --- Figure 4 (left): chat (WildChat-1M), Megatron Inference. Low loads: one 10-minute window per level;
+#     high loads: two 5-minute windows per level. Both after a 2-minute warmup. ---
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=600 STEADY_WINDOWS=1 DISPATCHER=nvl_hybrid PREFILL_HYBRID_RULE=local BENCH="12 25 50 100" EXP_NAME=ultra_pd_wildchat_hybrid_local_c12_100
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=300 STEADY_WINDOWS=2 DISPATCHER=nvl_hybrid PREFILL_HYBRID_RULE=local BENCH="64 128 256 512 1024 2048" EXP_NAME=ultra_pd_wildchat_hybrid_local
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=600 STEADY_WINDOWS=1 DISPATCHER=deepep BENCH="12 25 50 100" EXP_NAME=ultra_pd_wildchat_deepep_allfixes_c12_100
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=300 STEADY_WINDOWS=2 DISPATCHER=deepep BENCH="64 128" EXP_NAME=ultra_pd_wildchat_deepep_allfixes_c64_128
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=300 STEADY_WINDOWS=2 DISPATCHER=deepep BENCH="256 512 1024 2048 4096" EXP_NAME=ultra_pd_wildchat_deepep_allfixes
+
+# --- Figure 4 (right): chat, vLLM ---
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=600 STEADY_WINDOWS=1 NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local BENCH="12 25 50 64 100" EXP_NAME=ultra_pd_wildchat_vllm_hyb_v3a
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=600 STEADY_WINDOWS=1 NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local BENCH="128 256 512 1024 2048" EXP_NAME=ultra_pd_wildchat_vllm_hyb_v3b
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=600 STEADY_WINDOWS=1 BENCH="12 25 50 64 100 128" EXP_NAME=ultra_pd_wildchat_vllm_fi_a2a_c12_128
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=steady STEADY_DATASET=wildchat STEADY_STREAM=1 STEADY_NONCE=1 STEADY_IGNORE_EOS=0 MAX_GEN_TOKENS=0 STEADY_WARMUP=120 STEADY_WINDOW=300 STEADY_WINDOWS=2 BENCH="256 512 1024 2048 4096" EXP_NAME=ultra_pd_wildchat_vllm_fi_a2a
+
+# --- Figure 3: decode-step traces (Nsight Systems), static batches of WildChat prompts, 256 output tokens ---
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=smoke BENCH_DATASET=wildchat BENCH="25 100 250 400" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 DISPATCHER=nvl_hybrid PREFILL_HYBRID_RULE=local EXP_NAME=ultra_pd_decode_trace_hybrid
+inference-bench/configs/disagg/ultrav3_pd_swe.env CLIENT=smoke BENCH_DATASET=wildchat BENCH="25 100 250 400" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 DISPATCHER=deepep EXP_NAME=ultra_pd_decode_trace_deepep
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=smoke BENCH_DATASET=wildchat BENCH="100 250 400" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local EXP_NAME=ultra_pd_decode_trace_vllm_hybrid
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=smoke BENCH_DATASET=wildchat BENCH="100 250 400" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 EXP_NAME=ultra_pd_decode_trace_vllm_fi_a2a
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=smoke BENCH_DATASET=wildchat BENCH="150" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 NVLINK_HYBRID_THRESHOLD=1024 PREFILL_NVLINK_HYBRID_RULE=local EXP_NAME=ultra_pd_decode_trace_vllm_hybrid_b150
+inference-bench/configs/disagg/ultrav3_pd_swe.env FRAMEWORK=vllm CLIENT=smoke BENCH_DATASET=wildchat BENCH="150" BENCH_OSL=256 BENCH_ITERS=1 BENCH_WARMUP=1 PROFILE=1 PROFILE_ALL=1 BENCH_PAUSE=5 TIME=1:00:00 EXP_NAME=ultra_pd_decode_trace_vllm_fi_a2a_b150
